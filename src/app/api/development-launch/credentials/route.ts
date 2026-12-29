@@ -1,3 +1,4 @@
+import {credentialScope} from "@/lib/development-launch/credential-metadata";
 import { getDevelopmentLaunchService } from "@/lib/development-launch/service";
 import {
   assertLocalMutationRequest,
@@ -84,10 +85,11 @@ function optionalRateMultiplier(body: Record<string, unknown>): number | undefin
   return value;
 }
 
+/** 先按专属凭据契约校验原数组，禁止先丢弃无效元素把混合范围提升成合法独占范围。 */
 function optionalCreateAgentScope(body: Record<string, unknown>): string[] | undefined {
   if (body.agentScope === undefined || body.agentScope === null) return undefined;
   if (!Array.isArray(body.agentScope)) throw new Error("INVALID_REQUEST");
-  return body.agentScope.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return credentialScope(body.agentScope);
 }
 
 /** PUT 使用 null 明确表示清空白名单；undefined 则保留原值。 */
@@ -95,5 +97,5 @@ function optionalUpdateAgentScope(body: Record<string, unknown>): string[] | nul
   if (body.agentScope === undefined) return undefined;
   if (body.agentScope === null) return null;
   if (!Array.isArray(body.agentScope)) throw new Error("INVALID_REQUEST");
-  return body.agentScope.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return credentialScope(body.agentScope);
 }

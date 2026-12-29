@@ -1,4 +1,5 @@
 import type {DeepaaDatabase} from "@/lib/db/sqlite-driver";
+import {isGatewayClientId} from "@/proxy/gateway-agents";
 import { createHash } from "node:crypto";
 import { constants, type Dir } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
@@ -939,6 +940,7 @@ function parseCompleteLine(
   return { exchange: value };
 }
 
+/** 在登记前验证已知 v2 字段；自研标记只允许模型网关加合法的独立身份。 */
 function isRawCapturedExchangeV2(value: unknown): value is RawCapturedExchangeV2 {
   return isObject(value)
     && value.schemaVersion === 2
@@ -959,6 +961,9 @@ function isRawCapturedExchangeV2(value: unknown): value is RawCapturedExchangeV2
     && typeof value.routing.localPath === "string"
     && typeof value.routing.upstreamPath === "string"
     && typeof value.routing.method === "string"
+    && (value.routing.gatewayClient === undefined || (value.routing.gatewayClient === true
+      && value.routing.routeMode === "model" && value.routing.origin !== "agent_local_import"
+      && isGatewayClientId(value.routing.agent)))
     && (value.routing.agent === undefined
       || (typeof value.routing.agent === "string"
         && value.routing.agent.trim().length > 0

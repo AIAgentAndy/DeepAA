@@ -1,19 +1,12 @@
+import {capturedClient} from "./gateway-client";
 import { classifyProtocol } from "./protocol";
 import { semanticKindByGatewayId } from "../agent-registry";
 import type { Confidence, EvidencePointer, RawCapturedExchange } from "./types";
 
 export interface AgentFingerprint {
   id: string;
-  agentName:
-    | "claude-code"
-    | "codex"
-    | "opencode"
-    | "dsh"
-    | "zcode"
-    | "anthropic-sdk"
-    | "openai-sdk"
-    | "curl"
-    | "unknown";
+  /** 稳定的观测身份可以来自动态注册表，解析语义仍由封闭的 AgentKind 决定。 */
+  agentName: string;
   agentVersion?: string;
   protocol: string;
   sdk?: string;
@@ -26,6 +19,7 @@ export interface AgentFingerprint {
   }>;
 }
 
+/** 优先使用网关已校验的路由身份；其余来源才允许按 SDK 与 UA 推断。 */
 export function fingerprintAgent(exchange: RawCapturedExchange): AgentFingerprint {
   const protocol = classifyProtocol(exchange).protocol;
   const headers = exchange.request.headers;
@@ -42,7 +36,7 @@ export function fingerprintAgent(exchange: RawCapturedExchange): AgentFingerprin
 
   // 网关路径是最可信证据：/{agent}/v1 由注册表白名单解析，先于任何头部猜测。
   if (exchange.routing.agent) {
-    const routed = routingAgentName(exchange.routing.agent);
+    const routed = capturedClient(exchange.routing) ?? routingAgentName(exchange.routing.agent);
     if (routed) {
       addEvidence("routing-agent", exchange.routing.agent);
       return makeFingerprint(exchange, routed, protocol, evidence, "exact");
@@ -154,7 +148,10 @@ const AGENT_VERSION_HEADERS: Partial<Record<AgentFingerprint["agentName"], strin
   zcode: "x-zcode-app-version",
 };
 
+/** 按内置协议证据提取版本。自研客户端即使复用品牌 SDK，也不把 SDK 版本记为应用版本。 */
 function resolveAgentVersion(exchange: RawCapturedExchange, agentName: AgentFingerprint["agentName"]): string | undefined {
+  // 自研程序可以复用内置 SDK，不能把 SDK 版本当成自研应用版本。
+  if (capturedClient(exchange.routing)) return undefined;
   const versionHeaderName = AGENT_VERSION_HEADERS[agentName];
   if (versionHeaderName) {
     const header = exchange.request.headers[versionHeaderName];

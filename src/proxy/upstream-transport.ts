@@ -208,6 +208,7 @@ export function createUpstreamRequest(
   return request;
 }
 
+/** 保留端到端业务头；仅供本地关联的 X-DeepAA-* 不能出现在普通或故障转移上游。 */
 export function requestHeadersForUpstream(request: IncomingMessage, upstreamUrl: URL): OutgoingHttpHeaders {
   const connectionTokens = connectionHeaderTokens(request.rawHeaders);
   const headers: OutgoingHttpHeaders = {};
@@ -215,7 +216,7 @@ export function requestHeadersForUpstream(request: IncomingMessage, upstreamUrl:
     const originalName = request.rawHeaders[index]!;
     const name = originalName.toLowerCase();
     const value = request.rawHeaders[index + 1] ?? "";
-    if (name === "host" || HOP_BY_HOP_HEADERS.has(name) || connectionTokens.has(name)) continue;
+    if (name.startsWith("x-deepaa-") || name === "host" || HOP_BY_HOP_HEADERS.has(name) || connectionTokens.has(name)) continue;
     appendHeader(headers, name, value);
   }
   headers.host = upstreamUrl.host;

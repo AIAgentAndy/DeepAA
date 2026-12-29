@@ -1,3 +1,5 @@
+import {gatewayOwner, parseGatewayAgents, type GatewayAgentPatch} from "./proxy/gateway-agents";
+import {applyAgentPatch, narrowAgentGrants} from "./lib/gateway-agents/grants";
 import {mkdir, open, stat, unlink} from "node:fs/promises";
 import {dirname, join} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
@@ -103,6 +105,7 @@ export interface ProxyConfigUpdate {
   targetPricingOverride?: TargetPricingOverrideUpdate;
   targetDelete?: ProxyTargetDeleteUpdate;
   agentConnectionPatch?: AgentConnectionPatchUpdate;
+  gatewayAgentPatch?: GatewayAgentPatch;
   /**
    * 官方目录 wireApis 自动跟随（终极方案 2026-09-10）：目标侧模型协议能力不是用户决策，
    * 由目录同步任务在价格中心 wireApis 变化后物化到引用目标——代理进程不读价格中心，
@@ -168,6 +171,30 @@ export class ProxyConfigStore {
     return this.configPath;
   }
 
+  /** 逐个清理孤立密钥，每次都核对目标仍已删除；避免长批次占锁和同名目标重建竞争。 */
+  async withDeletedTargetKey(targetId: string, keyId: string, remove: () => Promise<void>): Promise<void> {
+    await this.withConfigLock(async () => {
+      const current = await this.readPersistedConfig();
+      if (current.targets.some(target => target.id === targetId)
+        || current.gatewayAgents?.some(agent => agent.grants.some(grant => grant.credentialId === keyId))) {
+        throw new Error("GATEWAY_KEY_IN_USE");
+      }
+      await remove();
+    });
+  }
+
+  /** 删除专用凭据与 grant 共用同一把文件锁，关闭先查引用再删除之间的并发授权窗口。 */
+  async withUnusedGatewayKey(id: string, remove: () => Promise<void>): Promise<void> {
+    await this.withConfigLock(async () => {
+      const current = await this.readPersistedConfig();
+      if (current.gatewayAgents?.some(agent => agent.grants.some(grant => grant.credentialId === id))) {
+        throw new Error("GATEWAY_KEY_IN_USE");
+      }
+      await remove();
+    });
+  }
+
+  /** 锁内重新校验目标、专用凭据与版本；CLI 更新只能收窄既有动态权限。 */
   async updateConfig(update: ProxyConfigUpdate): Promise<ProxyConfig> {
     await this.withConfigLock(async () => {
       let persisted = this.config;
@@ -180,12 +207,47 @@ export class ProxyConfigStore {
         throw new Error("CONFIG_REVISION_CONFLICT");
       }
 
+      const patch = update.gatewayAgentPatch;
+      if (patch && Object.keys(update).some(key => key !== "gatewayAgentPatch" && key !== "expectedRevision")) {
+        throw new Error("GATEWAY_INVALID");
+      }
       const merged = await mergeConfigUpdate(
         persisted,
         update,
         this.developmentCredentialsPath,
       );
+      if (patch) {
+        const authorize = patch.action === "grant" || (patch.action === "setEnabled" && patch.enabled);
+        const keys = authorize ? await this.gatewayKeys() : [];
+        merged.gatewayAgents = applyAgentPatch(persisted.gatewayAgents ?? [], patch, persisted.targets, keys);
+        if (authorize) {
+          // 重新启用需要重新核验所有实际价格条目，普通 grant 只校验本次替换的目标。
+          const agent = merged.gatewayAgents.find(item => item.id === patch.id)!;
+          const grants = agent.grants.filter(grant => patch.action !== "grant" || grant.targetId === patch.targetId);
+          if (grants.length) {
+            const {assertProxyTargetPriceMappings,readPricingConfig} = await import("./lib/pricing");
+            const pricing = await readPricingConfig(dirname(this.configPath));
+            for (const grant of grants) assertProxyTargetPriceMappings(pricing, {
+              supportedModels:[...new Set(grant.routes.map(route => route.modelId))],
+              pricing:persisted.targets.find(target => target.id === grant.targetId)?.pricing,
+            });
+          }
+        }
+      } else if (persisted.gatewayAgents) {
+        merged.gatewayAgents = persisted.gatewayAgents;
+      }
       const candidate = validateProxyConfig(merged, persisted.localProxyBaseUrl || this.localProxyBaseUrl);
+      if (!patch && candidate.gatewayAgents) {
+        candidate.gatewayAgents = narrowAgentGrants(candidate.gatewayAgents, persisted.targets, candidate.targets);
+      }
+      if (update.targetPatch?.target.development?.defaultCredentials || update.targets) {
+        const keys = await listCredentialMetadata(this.developmentCredentialsPath);
+        const dedicated = new Set(keys.filter(key => gatewayOwner(key.agentScope)).map(key => key.id));
+        // 两侧都查：修复器可能替换掉用户显式提交的非法项，归一化也可能去掉 ID 两端空白。
+        const submitted = update.targetPatch ? [update.targetPatch.target] : update.targets ?? [];
+        assertNoDedicatedCliRefs(submitted, dedicated);
+        assertNoDedicatedCliRefs(candidate.targets, dedicated);
+      }
       // 保存端严格校验备份链（UI 校验只是体验优化，服务端才是安全边界）：
       // 悬空/自引用条目已在归一化与 prune 阶段清理；此处拒绝「共同可服务
       // (Agent, wireApi) 为空」「指向 passthrough 目标」「超上限」的链路。
@@ -198,6 +260,12 @@ export class ProxyConfigStore {
       this.config = candidate;
     });
     return this.getConfig();
+  }
+
+  /** 复用凭据仓库严格解码，杜绝混合 scope 在字符串过滤后变成独占授权。 */
+  private async gatewayKeys() {
+    const {CredentialMetadataRepository} = await import("./lib/development-launch/credential-metadata");
+    return new CredentialMetadataRepository(this.developmentCredentialsPath).list();
   }
 
   private async readPersistedConfig(): Promise<ProxyConfig> {
@@ -213,8 +281,11 @@ export class ProxyConfigStore {
     return validateProxyConfig(parsed, effectiveBase);
   }
 
+  /** 在原子替换前执行与下次读取相同的字节上限，禁止落盘无法热加载的配置。 */
   private async persist(config: ProxyConfig): Promise<void> {
-    await atomicWriteFile(this.configPath, `${JSON.stringify(config, null, 2)}\n`);
+    const payload = `${JSON.stringify(config, null, 2)}\n`;
+    if (Buffer.byteLength(payload) > MAX_PROXY_CONFIG_BYTES) throw new Error("GATEWAY_CONFIG_LIMIT");
+    await atomicWriteFile(this.configPath, payload);
   }
 
   private async withConfigLock<T>(operation: () => Promise<T>): Promise<T> {
@@ -633,15 +704,27 @@ function clearDeletedTargetReferences(
   return next;
 }
 
+/** 复核普通 CLI 引用。与 V3 读取端使用相同的 trim 语义，避免规范化使专用密钥生效。 */
+function assertNoDedicatedCliRefs(targets: readonly Partial<ProxyTarget>[], dedicated: ReadonlySet<string>): void {
+  if (!dedicated.size) return;
+  for (const target of targets) {
+    for (const key of Object.values(target.development?.defaultCredentials ?? {})) {
+      if (typeof key === "string" && dedicated.has(key.trim())) throw new Error("GATEWAY_KEY_IMMUTABLE");
+    }
+  }
+}
+
 interface CredentialMetadataRecord {
+  kind?: string;
   id: string;
   targetId: string;
   agentScope?: string[];
 }
 
+/** 有界读取凭据元数据；跨目标授权校验只读取一次，不接触系统密钥。 */
 async function listCredentialMetadata(
   path: string,
-  targetId: string,
+  targetId?: string,
 ): Promise<CredentialMetadataRecord[]> {
   let parsed: unknown;
   try {
@@ -654,10 +737,11 @@ async function listCredentialMetadata(
   return (parsed as {credentials: unknown[]}).credentials.flatMap(value => {
     if (!value || typeof value !== "object") return [];
     const raw = value as Record<string, unknown>;
-    if (typeof raw.id !== "string" || raw.targetId !== targetId) return [];
+    if (typeof raw.id !== "string" || typeof raw.targetId !== "string" || (targetId && raw.targetId !== targetId)) return [];
     return [{
       id: raw.id,
-      targetId,
+      targetId: raw.targetId,
+      kind: raw.kind === undefined ? "api_key" : typeof raw.kind === "string" ? raw.kind : undefined,
       agentScope: Array.isArray(raw.agentScope)
         ? raw.agentScope.filter((item): item is string => typeof item === "string")
         : undefined,
@@ -716,6 +800,7 @@ function normalizeRequestPath(basePath: string, requestPath: string): string {
   return normalizedPath;
 }
 
+/** 兼容无动态身份的 V3 配置，统一校验并重建有界的目标、CLI 连接和独立网关授权。 */
 function validateProxyConfig(
   raw: unknown,
   fallbackLocalProxyBaseUrl = `http://127.0.0.1:${process.env.PROXY_PORT || "3211"}`,
@@ -750,10 +835,12 @@ function validateProxyConfig(
   const validTargets = pruneSupportedModelFallbacks(targets);
   validateTargetUniqueness(validTargets);
   const agentConnections = normalizeAgentConnections(value.agentConnections, validTargets);
+  const gatewayAgents = parseGatewayAgents(value.gatewayAgents);
   return {
     version: 3,
     revision: normalizeRevision(value.revision),
     agentConnections,
+    ...(gatewayAgents.length ? {gatewayAgents} : {}),
     targets: validTargets,
     localProxyBaseUrl,
     updatedAt: typeof value.updatedAt === "string" && value.updatedAt

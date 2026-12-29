@@ -1,3 +1,4 @@
+import {gatewayOwner, GATEWAY_SCOPE_PREFIX} from "@/proxy/gateway-agents";
 import { randomUUID } from "crypto";
 import { chmod, mkdir, readFile, rename, stat, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
@@ -40,6 +41,17 @@ interface CreateOAuthCredentialMetadataInput {
   now?: string;
 }
 
+/** 凭据范围与 CLI 模型范围分离，专用归属必须唯一，混合值不可静默降级成共享密钥。 */
+export function credentialScope(scope: unknown): string[] {
+  if (Array.isArray(scope) && scope.some(value => typeof value === "string" && value.startsWith(GATEWAY_SCOPE_PREFIX))) {
+    const owner = gatewayOwner(scope);
+    if (!owner) throw new Error("GATEWAY_INVALID");
+    return [GATEWAY_SCOPE_PREFIX + owner];
+  }
+  return normalizeAgentScope(scope);
+}
+
+/** 只保存专用归属及脱敏元数据；上游密钥由服务交给系统凭据库。 */
 export function createCredentialMetadata(
   input: CreateCredentialMetadataInput,
 ): DevelopmentCredentialMetadata {
@@ -54,7 +66,7 @@ export function createCredentialMetadata(
     throw new Error("UNSUPPORTED_PLATFORM");
   }
   const rateMultiplier = normalizeRateMultiplier(input.rateMultiplier);
-  const agentScope = normalizeAgentScope(input.agentScope);
+  const agentScope = credentialScope(input.agentScope);
   return {
     id,
     targetId: input.targetId,
@@ -292,6 +304,7 @@ function normalizeMetadataFile(value: unknown): MetadataFile {
   return { version: 1, credentials };
 }
 
+/** 从有界元数据恢复凭据，专用归属必须符合唯一身份格式，禁止用混合值隐式授予权限。 */
 function normalizeCredential(value: unknown): DevelopmentCredentialMetadata {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("INVALID_CREDENTIAL_METADATA");
@@ -310,7 +323,7 @@ function normalizeCredential(value: unknown): DevelopmentCredentialMetadata {
   } catch {
     rateMultiplier = undefined;
   }
-  const agentScope = normalizeAgentScope(raw.agentScope);
+  const agentScope = credentialScope(raw.agentScope);
   const kind = raw.kind === undefined || raw.kind === "api_key"
     ? "api_key"
     : raw.kind === "oauth"

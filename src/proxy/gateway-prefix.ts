@@ -136,7 +136,7 @@ export function rewriteModelValueBytes(
   match: ModelTokenMatch,
   modelId: string,
 ): Buffer {
-  const replacement = Buffer.from(JSON.stringify(modelId), "ascii");
+  const replacement = Buffer.from(JSON.stringify(modelId), "utf8");
   const rewritten = Buffer.allocUnsafe(
     source.length - (match.end - match.start) + replacement.length,
   );

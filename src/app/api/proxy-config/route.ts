@@ -18,6 +18,7 @@ import {
   waitForRoutingRevision,
 } from "@/lib/proxy-routing-status";
 import { ProxyConfigStore, type AgentConnectionPatchUpdate, type ProxyConfigUpdate, type TargetPricingOverrideUpdate } from "@/proxy-config";
+import {parseAgentPatch} from "@/proxy/gateway-agents";
 import {isKnownGatewayAgent} from "@/lib/agent-registry";
 import type {ProxyTarget} from "@/types";
 
@@ -80,6 +81,7 @@ export async function PUT(request: Request) {
   }
 }
 
+/** 解析本地单次配置写入。严格区分自研授权与 CLI / 供应商命令，禁止一次提交多个操作。 */
 export function normalizeProxyConfigUpdate(body: Record<string, unknown>): ProxyConfigUpdate {
   const allowedKeys = new Set([
     "nonce",
@@ -88,12 +90,17 @@ export function normalizeProxyConfigUpdate(body: Record<string, unknown>): Proxy
     "targetPricingOverride",
     "targetDelete",
     "agentConnectionPatch",
+    "gatewayAgentPatch",
     "localProxyBaseUrl",
   ]);
   if (Object.keys(body).some(key => !allowedKeys.has(key))) throw new Error("INVALID_REQUEST");
   if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 1) throw new Error("INVALID_REQUEST");
   const update: ProxyConfigUpdate = {expectedRevision: Number(body.expectedRevision)};
   let mutationCount = 0;
+  if (body.gatewayAgentPatch !== undefined) {
+    update.gatewayAgentPatch = parseAgentPatch(body.gatewayAgentPatch);
+    mutationCount += 1;
+  }
   if (body.targetPatch !== undefined) {
     if (!body.targetPatch || typeof body.targetPatch !== "object" || Array.isArray(body.targetPatch)) throw new Error("INVALID_REQUEST");
     const raw = body.targetPatch as Record<string, unknown>;

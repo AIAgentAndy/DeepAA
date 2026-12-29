@@ -1,3 +1,4 @@
+import {gatewayOwner} from "@/proxy/gateway-agents";
 import {spawn} from "node:child_process";
 import {createHash} from "node:crypto";
 import {resolve} from "node:path";
@@ -235,6 +236,7 @@ export class SyncService {
     });
   }
 
+  /** 验证并保存站点账号关联；查询余额同样需要普通凭据，不能选用自研网关专用密钥。 */
   async saveConsoleAccount(input: {
     targetId: string;
     providerType: SyncProviderType;
@@ -274,7 +276,7 @@ export class SyncService {
       const explicit = input.credentialId?.trim() || existingRow?.credentialId || "";
       if (!explicit) throw new Error("CONSOLE_CREDENTIAL_REQUIRED");
       const credential = await this.credentialsRepository.find(explicit);
-      if (!credential || credential.targetId !== input.targetId) {
+      if (!credential || gatewayOwner(credential.agentScope) || credential.targetId !== input.targetId) {
         throw new Error("CONSOLE_CREDENTIAL_TARGET_MISMATCH");
       }
       balanceCredentialId = credential.id;
@@ -395,7 +397,7 @@ export class SyncService {
       && input.providerType !== "anthropic-subscription") {
       if (!input.credentialId) throw new Error("PLAN_CREDENTIAL_REQUIRED");
       const credential = await this.credentialsRepository.find(input.credentialId);
-      if (!credential || credential.targetId !== input.targetId) {
+      if (!credential || gatewayOwner(credential.agentScope) || credential.targetId !== input.targetId) {
         throw new Error("PLAN_CREDENTIAL_TARGET_MISMATCH");
       }
       credentialId = credential.id;
@@ -496,7 +498,7 @@ export class SyncService {
       };
     }
     const credential = await this.credentialsRepository.find(credentialId);
-    if (!credential || credential.targetId !== targetId) throw new Error("MODEL_DISCOVER_CREDENTIAL_INVALID");
+    if (!credential || gatewayOwner(credential.agentScope) || credential.targetId !== targetId) throw new Error("MODEL_DISCOVER_CREDENTIAL_INVALID");
     const apiKey = await this.spawnCredential(["get", credentialId]);
     const probe = await probeOpenAiModels(baseUrl, apiKey);
     if (probe.authRequired) throw new Error("MODEL_DISCOVER_AUTH_INVALID");
@@ -708,7 +710,7 @@ export class SyncService {
     if (needsCredential) {
       if (!planConfig.credentialId) throw new Error("PLAN_CREDENTIAL_REQUIRED");
       const credential = await this.credentialsRepository.find(planConfig.credentialId);
-      if (!credential || credential.targetId !== targetId) {
+      if (!credential || gatewayOwner(credential.agentScope) || credential.targetId !== targetId) {
         throw new Error("PLAN_CREDENTIAL_TARGET_MISMATCH");
       }
     }
@@ -1614,7 +1616,7 @@ export class SyncService {
     if (input.kind === "credential") {
       if (!input.credentialId) throw new Error("INVALID_REQUEST");
       const credential = await this.credentialsRepository.find(input.credentialId);
-      if (!credential || credential.targetId !== input.targetId) throw new Error("CREDENTIAL_NOT_FOUND");
+      if (!credential || gatewayOwner(credential.agentScope) || credential.targetId !== input.targetId) throw new Error("CREDENTIAL_NOT_FOUND");
       return this.spawnCredential(["get", input.credentialId]);
     }
     const config = this.store.getPlanSyncConfig(input.targetId);

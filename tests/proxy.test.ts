@@ -810,16 +810,19 @@ describe("Node reverse proxy", () => {
 
   test("首字节前客户端中断不退休连接池条目：后续请求复用 keep-alive（2026-10-10 修复守卫）", async () => {
     let connections = 0;
-    let served = 0;
+    const sockets: IncomingMessage["socket"][] = [];
+    let aborted = false;
+    const releaseFirst = Promise.withResolvers<void>();
     const upstream = createServer(async (request, response) => {
-      served += 1;
-      if (served === 1) {
+      sockets.push(request.socket);
+      if (sockets.length === 1) {
         response.writeHead(200, {"content-type": "text/event-stream"});
         response.write(sse("response.created", {type: "response.created"}));
-        await delay(400);
+        await releaseFirst.promise;
         if (!response.destroyed) response.end(sse("response.completed", {type: "response.completed"}));
         return;
       }
+      if (sockets.length === 2) request.once("aborted", () => { aborted = true; });
       try {
         await readRequest(request); // 等完整请求体：被中断的部分上传永远等不到，真实上游同款语义
       } catch {
@@ -842,17 +845,21 @@ describe("Node reverse proxy", () => {
       method: "POST",
       body: JSON.stringify({model: prefixedModel(fixture, "gpt-test"), stream: true}),
     });
-    await delay(120);
-
-    // 请求 2：上传未完成即中断（首字节前）——若误退休池条目，请求 3 将走全新 TCP 连接。
-    await abortMidBodyUpload(fixture.proxy.port, prefixedModel(fixture, "gpt-test"));
-    await delay(80);
+    // 先确认第一个连接上确实有正在传输的 SSE。慢机器上按时间猜测会在凭据尚未就绪时提前断开。
+    try {
+      await waitFor(() => sockets.length === 1, 5_000);
+      // 等上游看到第二个不完整请求再中断，证明确实在测试连接池中已有租约的场景。
+      await abortMidBodyUpload(fixture.proxy.port, prefixedModel(fixture, "gpt-test"), () => sockets.length === 2);
+      await waitFor(() => aborted, 5_000);
+    } finally {
+      releaseFirst.resolve();
+    }
 
     // 请求 1 收尾后其连接回到空闲池，请求 3 应复用它（上游总 TCP 连接数 = 2）。
     const settled = await first;
     expect(settled.status).toBe(200);
     await settled.text();
-    await delay(60);
+
     const followup = await fetch(`http://127.0.0.1:${fixture.proxy.port}/codex/v1/responses`, {
       method: "POST",
       body: JSON.stringify({model: prefixedModel(fixture, "gpt-test")}),
@@ -860,6 +867,9 @@ describe("Node reverse proxy", () => {
     expect(followup.status).toBe(200);
     await followup.text();
     expect(connections).toBe(2);
+    expect(sockets).toHaveLength(3);
+    expect(sockets[1]).not.toBe(sockets[0]);
+    expect(sockets[2]).toBe(sockets[0]);
   });
 });
 
@@ -1089,32 +1099,27 @@ async function abortAfterText(port: number, marker: string, body: string): Promi
   });
 }
 
-/** 首字节前中断：声明大 content-length 但只上传含 model 字段的部分请求体后销毁连接。 */
-async function abortMidBodyUpload(port: number, model: string): Promise<void> {
-  await new Promise<void>(resolve => {
-    const socket = createConnection({host: "127.0.0.1", port});
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve();
-    };
-    socket.once("connect", () => {
-      socket.write([
-        "POST /codex/v1/responses HTTP/1.1",
-        "Host: 127.0.0.1",
-        "content-type: application/json",
-        "content-length: 4096",
-        "",
-        "",
-      ].join("\r\n"));
-      socket.write(`{"model":"${model}","stream":true,"pad":"`);
-      setTimeout(finish, 60);
+/** 仅在上游已收到第一个请求体分片后主动断开，超时必须失败，不能跳过待验的连接。 */
+async function abortMidBodyUpload(port: number, model: string, received: () => boolean): Promise<void> {
+  const socket = createConnection({host: "127.0.0.1", port});
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
     });
-    socket.once("error", finish);
-    setTimeout(finish, 1_500);
-  });
+    socket.write([
+      "POST /codex/v1/responses HTTP/1.1",
+      "Host: 127.0.0.1",
+      "content-type: application/json",
+      "content-length: 4096",
+      "",
+      "",
+    ].join("\r\n"));
+    socket.write(`{"model":"${model}","stream":true,"pad":"`);
+    await waitFor(received, 5_000);
+  } finally {
+    socket.destroy();
+  }
 }
 
 test("保存 round-trip 保留 supportedModelScopes 与 Agent 级默认密钥/模型", async () => {

@@ -5,6 +5,8 @@ import {
   type RoutingSnapshot,
   type RoutingTarget,
 } from "./routing-config.js";
+import {GATEWAY_BINDINGS} from "./gateway-agents.js";
+import {gatewayRouteKey} from "./gateway-client-access.js";
 import {parseGatewayModelId} from "./gateway-prefix.js";
 import {
   agentBindingForPath,
@@ -54,7 +56,7 @@ import type {AgentId} from "@/types";
 
 /** 网关当前支持的 Agent 标识；由 Agent 注册表推导，未来 Agent 在注册表扩展。 */
 export const GATEWAY_AGENTS: readonly AgentId[] = AGENT_REGISTRY.map(item => item.id);
-export type GatewayAgent = AgentId;
+export type GatewayAgent = string;
 
 export interface GatewayAgentPath {
   agent: GatewayAgent;
@@ -66,11 +68,11 @@ export interface GatewayAgentPath {
  * 解析网关 Agent 路径：/{agent}/v1/{协议路径}。
  * 无 agent 段的历史路径（/v1/...）一律返回 null（项目未上线，不做旧格式兼容）。
  */
-export function parseGatewayAgentPath(pathname: string): GatewayAgentPath | null {
+export function parseGatewayAgentPath(pathname: string, snapshot?: RoutingSnapshot): GatewayAgentPath | null {
   const segments = pathname.split("/").filter(Boolean);
   if (segments.length < 2) return null;
   const agent = segments[0]!;
-  if (!isKnownGatewayAgent(agent)) return null;
+  if (!isKnownGatewayAgent(agent) && !snapshot?.gatewayAgents?.has(agent)) return null;
   if (segments[1] !== "v1") return null;
   return {
     agent,
@@ -79,15 +81,23 @@ export function parseGatewayAgentPath(pathname: string): GatewayAgentPath | null
 }
 
 /** 判断是否为网关支持的请求路径；协议路径必须命中该 Agent 注册的 binding。 */
-export function isGatewayPostPath(pathname: string): boolean {
-  const parsed = parseGatewayAgentPath(pathname);
+export function isGatewayPostPath(pathname: string, snapshot?: RoutingSnapshot): boolean {
+  const parsed = parseGatewayAgentPath(pathname,snapshot);
   if (!parsed) return false;
-  return agentBindingForPath(parsed.agent, parsed.protocolPath) !== undefined;
+  return routeBinding(parsed,snapshot) !== undefined;
 }
 
-export function isGatewayModelsPath(pathname: string): boolean {
-  const parsed = parseGatewayAgentPath(pathname);
+/** 动态身份可列出自己的模型，目录访问仍需要与转发相同的令牌。 */
+export function isGatewayModelsPath(pathname: string, snapshot?: RoutingSnapshot): boolean {
+  const parsed = parseGatewayAgentPath(pathname,snapshot);
   return parsed !== null && parsed.protocolPath === "/v1/models";
+}
+
+/** 静态身份走内置绑定，动态身份只能命中受控的协议表，再由授权明细收窄。 */
+function routeBinding(path: GatewayAgentPath, snapshot?: RoutingSnapshot) {
+  return snapshot?.gatewayAgents?.has(path.agent)
+    ? GATEWAY_BINDINGS.find(item => item.gatewayPath === path.protocolPath)
+    : agentBindingForPath(path.agent,path.protocolPath);
 }
 
 /**
@@ -102,10 +112,10 @@ export function decideGatewayRoute(
   pathname: string,
   requestedModel: string,
 ): GatewayRouteDecision {
-  const path = parseGatewayAgentPath(pathname);
+  const path = parseGatewayAgentPath(pathname,snapshot);
   if (!path) throw new GatewayRouteError("INVALID_ROUTE");
   // Agent 与协议路径由注册表 binding 声明；未注册的路径一律本地拒绝。
-  const binding = agentBindingForPath(path.agent, path.protocolPath);
+  const binding = routeBinding(path,snapshot);
   if (!binding) throw new GatewayRouteError("PROTOCOL_MISMATCH");
   const parsed = parseGatewayModelId(requestedModel);
   if (!parsed) throw new GatewayRouteError("MODEL_PREFIX_REQUIRED");
@@ -120,7 +130,9 @@ export function decideGatewayRoute(
   if (!target.supportedModels.includes(parsed.modelId)) {
     throw new GatewayRouteError("MODEL_NOT_ALLOWED");
   }
-  if (!isModelAllowedForAgent(target, parsed.modelId, path.agent)) {
+  const client = snapshot.gatewayAgents?.get(path.agent);
+  const clientKey = client && gatewayRouteKey(client,target,parsed.modelId,binding.wireApi);
+  if (client ? !clientKey : !isModelAllowedForAgent(target, parsed.modelId, path.agent)) {
     throw new GatewayRouteError("MODEL_NOT_ALLOWED");
   }
   if (!isModelWireApiAllowedForAgent(target, parsed.modelId, binding.wireApi)) {
@@ -133,7 +145,7 @@ export function decideGatewayRoute(
   if (isPassthrough && !bindingSupportsSubscription(path.agent, binding.wireApi)) {
     throw new GatewayRouteError("SUBSCRIPTION_PASSTHROUGH_UNSUPPORTED");
   }
-  const credentialId = isPassthrough ? undefined : resolveCredentialForAgent(target, path.agent);
+  const credentialId = isPassthrough ? undefined : client ? clientKey : resolveCredentialForAgent(target, path.agent);
   if (!isPassthrough && !credentialId) throw new GatewayRouteError("CREDENTIAL_NOT_CONFIGURED");
 
   return {

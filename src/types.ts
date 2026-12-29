@@ -357,6 +357,8 @@ export interface ProxyTarget {
 }
 
 export interface ProxyConfig {
+  /** 本地自研网关身份与独占授权；省略时仅启用既有内置注册表。 */
+  gatewayAgents?: import("./proxy/gateway-agents").GatewayAgent[];
   version: 3;
   revision: number;
   /** 键存在表示用户显式接入该 Agent；缺失表示未接入。 */

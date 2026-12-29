@@ -70,6 +70,8 @@ import {
   parseGatewayAgentPath,
   type GatewayRouteDecision,
 } from "./proxy/gateway-router.js";
+import {GatewayModelProbe} from "./proxy/gateway-model-probe.js";
+import {consumeGatewayAccess, gatewayModelList} from "./proxy/gateway-client-access.js";
 import {GatewayTokenResolver} from "./proxy/token-resolver.js";
 import {isPlaceholderAuthorization} from "./proxy/official-upstream.js";
 import {
@@ -275,6 +277,7 @@ export async function startProxy(
   };
 }
 
+/** 先确定本次不可变路由快照并验证本地身份，再创建正文收集器和转发计划。 */
 async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
@@ -307,11 +310,19 @@ async function handleRequest(
   const snapshot = routingController.current();
   const method = request.method || "GET";
 
-  if (method === "GET" && isGatewayModelsPath(localUrl.pathname)) {
+  const agentPath = parseGatewayAgentPath(localUrl.pathname,snapshot);
+  const custom = agentPath && snapshot.gatewayAgents?.get(agentPath.agent);
+  const denied = consumeGatewayAccess(request,custom ?? undefined);
+  if (denied) {
+    writeLocalError(response, denied === "identity" ? 400 : 401,
+      denied === "identity" ? "INVALID_GATEWAY_IDENTITY" : "GATEWAY_AUTH_REQUIRED");
+    return;
+  }
+  if (method === "GET" && isGatewayModelsPath(localUrl.pathname,snapshot)) {
     writeGatewayModels(request, response, snapshot);
     return;
   }
-  if (method !== "POST" || !isGatewayPostPath(localUrl.pathname)) {
+  if (method !== "POST" || !isGatewayPostPath(localUrl.pathname,snapshot)) {
     writeLocalError(response, 404, "TARGET_NOT_FOUND");
     return;
   }
@@ -322,7 +333,7 @@ async function handleRequest(
     (targetId, modelId) => {
       const chain = snapshot.targetsById.get(targetId)?.modelFallbacks.get(modelId);
       return chain !== undefined && chain.length > 0;
-    });
+    }, custom ? new GatewayModelProbe() : undefined);
   if (!peek.ok) {
     writeLocalError(response, peek.code === "REQUEST_BODY_TOO_LARGE" ? 413 : 400, peek.code);
     return;
@@ -383,6 +394,8 @@ async function handleRequest(
     }
   }
 
+  // 等待压缩扫描期间可能收到重复 model 或客户端断开，不得继续创建转发资源。
+  if (request.aborted || response.writableEnded || response.destroyed) return;
   if (!failoverPlan) {
     // 订阅透传防御（2026-10-08 用户确认）：占位/缺失凭据打到订阅透传目标时，
     // 不转发上游（必然 401 或网络不可达），本地给出明确指引——文案按 Agent 分化：
@@ -452,6 +465,7 @@ async function handleRequest(
         routeMode: "model",
         clientCredentialId: decision.credentialId,
         agent: decision.agent,
+        ...(custom ? {gatewayClient:true as const} : {}),
         wireApi: decision.wireApi,
       },
       model: decision.modelId,
@@ -461,6 +475,7 @@ async function handleRequest(
 
   await forwardWithFailover(store, agents, timeouts, failoverOptions, tokenResolver, failoverRegistry, {
     plan: failoverPlan,
+    gatewayClient: Boolean(custom),
     request,
     response,
     bodySource: peek.bodySource,
@@ -488,6 +503,7 @@ interface ForwardPlan {
   serviceTier?: "priority" | "flex" | "fast";
 }
 
+/** 流式转发并异步捕获直连请求。客户端在获取连接期间中止时先释放租约和正文收集器。 */
 async function forwardToUpstream(
   store: CaptureStore,
   agents: UpstreamAgentPool,
@@ -533,7 +549,12 @@ async function forwardToUpstream(
 
     // 池保留仅由配置快照变更驱动（RoutingConfigController.onSnapshot）：per-request
     // 退休会误杀同 origin 的兄弟通道（直连/隧道并存，2026-10-10）。
-    const lease = await agents.acquire(plan.upstreamUrl, plan.model);
+  const lease = await agents.acquire(plan.upstreamUrl, plan.model);
+  if (request.aborted || response.writableEnded || response.destroyed) {
+    lease.release();
+    await Promise.allSettled([finishRequestCapture(),responseCollector.finish()]);
+    return;
+  }
   const routing = {...plan.routing};
   let connectionStatus: ProxyCapturedExchangeInput["connectionStatus"] = "open_completed";
   let upstreamResponse: IncomingMessage | undefined;
@@ -651,7 +672,7 @@ async function forwardToUpstream(
         const body = Buffer.from(JSON.stringify({error: "Bad Gateway"}));
         responseCollector.capture(body);
         responseBodyResult = responseCollector.finish();
-        if (!response.destroyed) {
+        if (!response.destroyed && !response.headersSent) {
           response.writeHead(502, "Bad Gateway", {
             "content-type": "application/json",
             "content-length": String(body.length),
@@ -675,6 +696,7 @@ async function forwardToUpstream(
 }
 
 interface FailoverForwardContext {
+  gatewayClient: boolean;
   plan: FailoverPlan;
   request: IncomingMessage;
   response: ServerResponse;
@@ -785,7 +807,7 @@ async function forwardWithFailover(
   const attemptsMeta: CaptureFailoverAttempt[] = [];
   let connectionStatus: ProxyCapturedExchangeInput["connectionStatus"] = "open_completed";
   let firstTokenMs: number | undefined;
-  let clientAborted = false;
+  let clientAborted = request.aborted;
   request.once("aborted", () => { clientAborted = true; });
 
   let committed: CommittedAttempt | undefined;
@@ -826,6 +848,7 @@ async function forwardWithFailover(
           routeMode: "model" as const,
           ...(input.decision.credentialId ? {clientCredentialId: input.decision.credentialId} : {}),
           agent: input.decision.agent,
+          ...(context.gatewayClient ? {gatewayClient:true as const} : {}),
           wireApi: input.decision.wireApi,
           ...(input.failover ? {failover: input.failover} : {}),
         },
@@ -877,6 +900,10 @@ async function forwardWithFailover(
     let headers: OutgoingHttpHeaders;
     try {
       const prepared = await prepareFailoverAttemptHeaders(decision, context, tokenResolver);
+      if (clientAborted || response.writableEnded || response.destroyed) {
+        await Promise.allSettled([requestCollector.finish(),responseCollector.finish()]);
+        break;
+      }
       upstreamUrl = prepared.upstreamUrl;
       headers = prepared.headers;
     } catch (error) {
@@ -928,6 +955,13 @@ async function forwardWithFailover(
     });
 
     const lease = await agents.acquire(upstreamUrl, decision.modelId);
+    if (clientAborted || response.writableEnded || response.destroyed) {
+      lease.release();
+      rewrite.destroy();
+      if (sourceStream !== liveBody) (sourceStream as Readable).destroy();
+      await Promise.allSettled([requestCollector.finish(),responseCollector.finish()]);
+      break;
+    }
 
     // 尝试的显式取消路径（P0）：切换候选时销毁旧管道并停写采集器，
     // 防止旧数据/旧错误（如 EPIPE）干扰新尝试或销毁客户端响应。
@@ -1364,13 +1398,14 @@ function snapshotOrigins(snapshot: RoutingSnapshot): Set<string> {
  * 3. 输出格式由 modelsResponseFormatForWireApi 决定，不由 Agent 名称决定；
  * 4. 模型列表同时按 Agent scope 与模型 wire API 能力过滤；订阅供应商按 binding 放行。
  */
+/** 已认证的自研身份按显式授权列目录，内置客户端保留原有默认协议和响应形态。 */
 function writeGatewayModels(
   request: IncomingMessage,
   response: ServerResponse,
   snapshot: RoutingSnapshot,
 ): void {
   const localUrl = new URL(request.url || "/", `http://${request.headers.host}`);
-  const parsed = parseGatewayAgentPath(localUrl.pathname);
+  const parsed = parseGatewayAgentPath(localUrl.pathname,snapshot);
   if (!parsed) {
     writeLocalError(response, 404, "TARGET_NOT_FOUND");
     return;
@@ -1379,6 +1414,13 @@ function writeGatewayModels(
   const requestedWireApi = localUrl.searchParams.get("wireApi");
   if (requestedWireApi && !isKnownWireApi(requestedWireApi)) {
     writeLocalError(response, 400, "MODEL_WIRE_API_UNSUPPORTED");
+    return;
+  }
+  const custom = snapshot.gatewayAgents?.get(agent);
+  if (custom) {
+    const body = gatewayModelList(snapshot,custom,requestedWireApi,GATEWAY_MODELS_LIMIT);
+    response.writeHead(200,{"content-type":"application/json","cache-control":"no-store"});
+    response.end(JSON.stringify(body));
     return;
   }
   if (requestedWireApi && !agentSupportsWireApi(agent, requestedWireApi as WireApi)) {
@@ -1458,7 +1500,7 @@ type GatewayPeekResult =
     /** ≤maxBytes 的请求体前缀扫描窗口；done 在窗口封顶或请求体结束时兑现。 */
     scan: {buffer(): Buffer; done: Promise<void>};
   }
-  | {ok: false; code: "MODEL_FIELD_NOT_FOUND" | "MODEL_PREFIX_REQUIRED" | "REQUEST_BODY_TOO_LARGE"};
+  | {ok: false; code: "INVALID_MODEL_FIELD" | "MODEL_FIELD_NOT_FOUND" | "MODEL_PREFIX_REQUIRED" | "REQUEST_BODY_TOO_LARGE"};
 
 type GatewayPeekErrorCode = Extract<GatewayPeekResult, {ok: false}>["code"];
 
@@ -1482,6 +1524,7 @@ async function peekGatewayModel(
   /** 压缩证据扫描窗口（独立于 model 定位上限：标记可能被大 instructions 推向深处）。 */
   scanWindowBytes: number,
   isFailoverArmed: (targetId: string, modelId: string) => boolean,
+  clientProbe?: GatewayModelProbe,
 ): Promise<GatewayPeekResult> {
   if (expectContinue) response.writeContinue();
   const chunks: Buffer[] = [];
@@ -1534,7 +1577,19 @@ async function peekGatewayModel(
       }
       resolvePromise({ok: false, code});
     };
+    /** 动态路径先核查顶层模型，后续分片也不允许追加第二个 model 覆盖已授权值。 */
     const onData = (chunk: Buffer) => {
+      const topLevel = clientProbe?.push(chunk);
+      if (topLevel === null) {
+        if (!settled) return fail("INVALID_MODEL_FIELD");
+        // 前缀可能已流向上游。终止请求并触发既有 aborted 清理，禁止传递存在歧义的分片。
+        request.removeListener("data", onData);
+        settleScan();
+        if (!response.headersSent) writeLocalError(response,400,"INVALID_MODEL_FIELD");
+        request.destroy();
+        bodyOut?.destroy();
+        return;
+      }
       pushScan(chunk);
       if (requestedModel === undefined) {
         // model 定位阶段保留防御性拷贝（原既有行为）；定位完成后不再逐分片拷贝。
@@ -1546,7 +1601,7 @@ async function peekGatewayModel(
           return;
         }
         const accumulated = Buffer.concat(chunks);
-        const match = findModelTokenBytes(accumulated);
+        const match = clientProbe ? topLevel : findModelTokenBytes(accumulated);
         if (!match) return;
         const parsed = parseGatewayModelId(match.model);
         if (!parsed) {

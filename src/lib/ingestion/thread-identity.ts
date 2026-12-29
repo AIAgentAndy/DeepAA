@@ -3,6 +3,7 @@ import type {
   ResolvedAgentPath,
   ThreadIdentityDiagnostic,
 } from "../db/models";
+import {clientIdentity} from "../harness/gateway-client";
 import { codexTurnMetadata } from "../harness/agent";
 import { fingerprintAgent } from "../harness/fingerprint";
 import { stableHash } from "../harness/normalizer";
@@ -114,11 +115,17 @@ export function resolveAgentPath(exchange: RawCapturedExchange): ResolvedAgentPa
   };
 }
 
+/** 自研身份不消费品牌头或缓存键，缺少业务会话时逐请求隔离，防止日期桶串会话。 */
 function resolveSessionIdentity(
   exchange: RawCapturedExchange,
   agentName: string,
   metadata: Readonly<Record<string, unknown>>
 ): SessionIdentity {
+  const client = clientIdentity(exchange);
+  if (client) {
+    return client.session ? externalSessionIdentity(client.session,"session-header","exact")
+      : {identity:"exchange/"+invalidCaptureFallbackIdentity(exchange),source:"capture-session",confidence:"low"};
+  }
   const headers = exchange.request.headers;
   const body = objectValue(exchange.request.parsedBody);
   // ZCode：主会话与 subagent 使用不同 x-session-id，父子归并只体现在共享的
@@ -213,12 +220,23 @@ function resolveSessionIdentity(
   };
 }
 
+/** 自研分支只认显式父子关系；未提供分支时与其它来源共用固定私有根。 */
 function resolveThreadIdentity(
   exchange: RawCapturedExchange,
   agentName: string,
   sessionIdentity: string,
   metadata: Readonly<Record<string, unknown>>
 ): ThreadIdentity {
+  const client = clientIdentity(exchange);
+  if (client) {
+    if (!client.thread) return defaultRootIdentity();
+    return {
+      providerIdentity:client.thread, rootProviderIdentity:PRIVATE_DEFAULT_ROOT_IDENTITY,
+      parentProviderIdentity:client.parent ?? PRIVATE_DEFAULT_ROOT_IDENTITY,
+      externalThreadId:client.thread, externalParentThreadId:client.parent,
+      source:"gateway-thread-header", isRoot:false, displayName:client.thread,
+    };
+  }
   if (agentName === "codex") {
     return resolveCodexThreadIdentity(exchange, sessionIdentity, metadata);
   }

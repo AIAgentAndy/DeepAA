@@ -4,6 +4,7 @@ import {SearchableSelect} from "@/components/searchable-select";
 import {confirmDialog} from "@/components/confirm-dialog";
 import {ProxyFallbackDialog} from "./proxy-fallback-dialog";
 import {agentLabel, AGENT_CATALOG, agentCompatibleModelsForTarget, buildAgentDropPatch, protocolAgentsForTarget, resolveTargetAgentCapability, servedAgentsForTarget} from "@/components/proxy-management/agent-catalog";
+import {gatewayOwner} from "@/proxy/gateway-agents";
 import {AgentScopePicker} from "@/components/agent-scope-picker";
 import {SecretRevealChip} from "./secret-reveal";
 import {eligibleDefaultModelForAgent, nextCredentialLabel} from "@/lib/proxy-management-domain";
@@ -63,6 +64,7 @@ interface ProxyResourcesTabProps {
   onRemoveTargetPrice: (targetModelId: string) => Promise<void>;
 }
 
+/** 管理目标模型与密钥。自研专用凭据独立展示，禁止进入普通模型发现和 CLI 适用编辑器。 */
 export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
   const {target, config, credentials, pricingModels, busy, onSaveTargetPatch} = props;
   const [discovering, setDiscovering] = useState(false);
@@ -121,19 +123,20 @@ export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
     modelVendors: target.pricing?.modelVendors,
   });
 
+  const discoveryKeys = targetCredentials.filter(item => !gatewayOwner(item.agentScope));
   // 自定义供应商探测模型时默认选中一条密钥：优先 Agent 默认密钥，否则第一条供应商密钥。
   useEffect(() => {
-    if (discoveryCredentialId || targetCredentials.length === 0) return;
+    if (discoveryKeys.some(item => item.id === discoveryCredentialId)) return;
     const preferred = AGENT_CATALOG
       .map(agent => target.development?.defaultCredentials?.[agent.id])
-      .find((id): id is string => Boolean(id) && targetCredentials.some(item => item.id === id))
-      || targetCredentials[0]?.id;
-    if (preferred) setDiscoveryCredentialId(preferred);
-  }, [discoveryCredentialId, targetCredentials, target.development]);
+      .find(id => discoveryKeys.some(item => item.id === id)) ?? discoveryKeys[0]?.id ?? "";
+    setDiscoveryCredentialId(preferred);
+  }, [discoveryCredentialId, discoveryKeys, target.development]);
 
+  /** 专用密钥不参与模型发现，选择刷新后服务端也会重新验证凭据。 */
   async function runDiscovery() {
     if (discovering) return;
-    if (!discoveryCredentialId) {
+    if (!discoveryKeys.some(item => item.id === discoveryCredentialId)) {
       setDiscoverError("请先选择一条已保存的供应商密钥，再探测模型。");
       return;
     }
@@ -283,7 +286,7 @@ export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
         {props.providerCatalogReview ? <div className={styles.formStack}><ProviderCatalogReview review={props.providerCatalogReview} busy={busy || props.providerCatalogLoading} createMode={false} onCancel={props.onCancelProviderCatalogReview} onConfirm={props.onConfirmProviderCatalogReview} /></div> : null}
       </> : <>
       <header className={styles.cardHeader}><div><h3>模型探测</h3><p>先选择供应商密钥，再请求上游 /models。探测只生成新旧差异；只有价格中心唯一匹配且经用户确认的模型才能加入 Agent 可见模型。</p></div></header>
-      <div className={styles.addRow}><label className={styles.field}><span>模型发现密钥</span><select value={discoveryCredentialId} onChange={event => setDiscoveryCredentialId(event.currentTarget.value)}><option value="">请选择供应商密钥</option>{targetCredentials.map(item => <option key={item.id} value={item.id}>{item.label} · {formatCredentialFingerprint(item.fingerprintSuffix)}</option>)}</select></label><button type="button" className={styles.secondaryButton} onClick={() => void runDiscovery()} disabled={discovering || busy || !discoveryCredentialId}><RefreshCw size={16} /> {discovering ? "探测中…" : "探测上游模型"}</button></div>
+      <div className={styles.addRow}><label className={styles.field}><span>模型发现密钥</span><select value={discoveryCredentialId} onChange={event => setDiscoveryCredentialId(event.currentTarget.value)}><option value="">请选择供应商密钥</option>{discoveryKeys.map(item => <option key={item.id} value={item.id}>{item.label} · {formatCredentialFingerprint(item.fingerprintSuffix)}</option>)}</select></label><button type="button" className={styles.secondaryButton} onClick={() => void runDiscovery()} disabled={discovering || busy || !discoveryCredentialId}><RefreshCw size={16} /> {discovering ? "探测中…" : "探测上游模型"}</button></div>
       {discoverError ? <p className={styles.errorText} role="alert">{discoverError}</p> : null}
       {discoveryResult ? <div className={styles.formStack}>
         <ModelDiscoveryTable result={discoveryResult} selectedModelIds={selectedDiscoveredModels} onToggle={toggleDiscoveredModel} onToggleAll={toggleAllDiscoveredModels} />
@@ -318,6 +321,12 @@ export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
         {credentialError ? <p className={styles.errorText} role="alert">{credentialError}</p> : null}
       </form> : null}
       {targetCredentials.length === 0 ? <p className={styles.emptyCompact}>该供应商还没有系统密钥。</p> : <div className={styles.credentialList}>{targetCredentials.map(item => {
+        const owner = gatewayOwner(item.agentScope);
+        if (owner) return <article key={item.id} className={styles.credentialRow}>
+          <div><strong>{item.label}</strong><small>自研 Agent · {owner} 专用 · 倍率 {item.rateMultiplier ?? 1}</small></div>
+          <button type="button" className={styles.dangerTextButton} disabled={busy}
+            onClick={() => void props.onDeleteCredential(item.id).catch(() => { /* 父组件已展示服务端拒绝原因。 */ })}>删除专用密钥</button>
+        </article>;
         const defaultAgents = KNOWN_AGENT_IDS.filter(agent =>
           target.development?.defaultCredentials?.[agent] === item.id
           && servedSet.has(agent)

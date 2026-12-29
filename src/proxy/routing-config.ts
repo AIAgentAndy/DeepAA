@@ -1,3 +1,4 @@
+import {parseGatewayAgents, type GatewayAgent} from "./gateway-agents.js";
 import {randomUUID} from "node:crypto";
 import {watch, type FSWatcher} from "node:fs";
 import {stat} from "node:fs/promises";
@@ -77,6 +78,7 @@ export function resolveCredentialForAgent(
 }
 
 export interface RoutingSnapshot {
+  readonly gatewayAgents?: ReadonlyMap<string,GatewayAgent>;
   readonly revision: number;
   readonly targetsById: ReadonlyMap<string, RoutingTarget>;
 }
@@ -277,6 +279,7 @@ class ReadonlyMapView<K, V> implements ReadonlyMap<K, V> {
   [Symbol.iterator](): MapIterator<[K, V]> { return this.#source[Symbol.iterator](); }
 }
 
+/** 将 V3 动态注册项与目标同时发布；未声明的协议不可从静态 URL 推断出动态授权。 */
 function parseRoutingSnapshot(raw: unknown, localProxyBaseUrl: string): RoutingSnapshot {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Routing config must be an object");
@@ -292,7 +295,24 @@ function parseRoutingSnapshot(raw: unknown, localProxyBaseUrl: string): RoutingS
     if (byId.has(target.id)) throw new Error(`Duplicate routing target id: ${target.id}`);
     byId.set(target.id, target);
   }
+  const clients = parseGatewayAgents(value.gatewayAgents);
+  for (const client of clients) {
+    for (const grant of client.grants) {
+      const rawTarget = value.targets.find((row: unknown) => isRecord(row) && row.id === grant.targetId);
+      const declared = isRecord(rawTarget) && isRecord(rawTarget.supportedModelWireApis) ? rawTarget.supportedModelWireApis : {};
+      grant.routes = grant.routes.filter(route => {
+        const apis = declared[route.modelId];
+        return Array.isArray(apis) && apis.includes(route.wireApi);
+      });
+      grant.routes.forEach(Object.freeze);
+      Object.freeze(grant.routes);
+      Object.freeze(grant);
+    }
+    Object.freeze(client.grants);
+    Object.freeze(client);
+  }
   return Object.freeze({
+    ...(clients.length ? {gatewayAgents:new ReadonlyMapView(new Map(clients.map(client => [client.id,client])))} : {}),
     revision,
     targetsById: new ReadonlyMapView(byId),
   });

@@ -20,6 +20,8 @@ export interface MultiSelectFilterProps {
   ariaLabel?: string;
   /** 触发器最小宽度（px）；面板宽度跟随触发器，用于加宽搜索型多选（如价格中心「模型」）。 */
   triggerMinWidth?: number;
+  /** 授权场景必须区分“全选”和“无权限”。普通筛选器沿用全选等价于不过滤。 */
+  explicitSelection?: boolean;
 }
 
 const MAX_RENDERED_OPTIONS = 200;
@@ -45,6 +47,7 @@ export function MultiSelectFilter({
   searchPlaceholder,
   ariaLabel,
   triggerMinWidth,
+  explicitSelection = false,
 }: MultiSelectFilterProps) {
   const [open, setOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{top?: number; bottom?: number; left: number; width: number} | null>(null);
@@ -119,7 +122,7 @@ export function MultiSelectFilter({
     setOpen(false);
     setMenuPos(null);
     if (!unchanged) {
-      onChange(next.length > 0 && next.length === options.length ? [] : next);
+      onChange(!explicitSelection && next.length > 0 && next.length === options.length ? [] : next);
     }
   }
 
@@ -153,7 +156,7 @@ export function MultiSelectFilter({
   const titleLabels = selected.slice(0, MAX_TITLE_LABELS).map(optionLabelOf);
   const titleText = selected.length > 0
     ? `${label}：已选 ${titleLabels.join("、")}${selected.length > titleLabels.length ? ` 等 ${selected.length} 项` : ""}`
-    : `${label}：全部`;
+    : explicitSelection ? `${label}：未选择` : `${label}：全部`;
 
   return (
     <div className="msf">

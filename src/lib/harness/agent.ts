@@ -1,4 +1,5 @@
 import { fingerprintAgent } from "./fingerprint";
+import {clientIdentity} from "./gateway-client";
 import { classifyProtocol } from "./protocol";
 import { normalizeExchange, stableHash } from "./normalizer";
 import type { NormalizedExchange } from "./normalizer";
@@ -284,6 +285,8 @@ export function codexTurnMetadata(
 export function agentTurnMetadata(
   raw: RawCapturedExchange,
 ): ReturnType<typeof codexTurnMetadata> {
+  const client = clientIdentity(raw);
+  if (client) return client.turn ? {turnId:client.turn,requestKind:"turn",threadSource:"user"} : {};
   const codex = codexTurnMetadata(raw);
   if (codex.turnId) return codex;
   const opencodeRequestId = stringValue(raw.request.headers["x-opencode-request"]);

@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import type { RawBodyVerification } from "../db/models";
+import {isGatewayClientId} from "@/proxy/gateway-agents";
 import { isKnownSemanticAgentKind } from "../agent-registry";
 import { classifyProtocol } from "../harness/protocol";
 import { fingerprintAgent } from "../harness/fingerprint";
@@ -379,7 +380,9 @@ function assembleExchangeProjection(
   };
 }
 
+/** 自研身份独立统计，投影语义与导出一致，采用通用协议分类。 */
 function semanticAgentKind(agentName: string): AgentKind {
+  if (isGatewayClientId(agentName)) return "generic";
   // 注册表驱动：已知语义 AgentKind 原样通过；SDK/curl 属通用工具；其余未知。
   if (isKnownSemanticAgentKind(agentName)) return agentName as AgentKind;
   if (

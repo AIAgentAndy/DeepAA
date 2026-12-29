@@ -1,3 +1,4 @@
+import {gatewayOwner} from "@/proxy/gateway-agents";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { opendir, realpath, rm, stat } from "fs/promises";
@@ -34,6 +35,7 @@ import {
 } from "./strategies/shared";
 import {
   CredentialMetadataRepository,
+  credentialScope,
   createCredentialMetadata,
   credentialSecretIds,
   normalizeRateMultiplier,
@@ -92,6 +94,8 @@ const LAUNCH_NOTICE_WARNING_CODES = new Set([
 interface ProxyConfigProvider {
   reload(): Promise<void>;
   getConfig(): ProxyConfig;
+  withDeletedTargetKey?(targetId: string, keyId: string, remove: () => Promise<void>): Promise<void>;
+  withUnusedGatewayKey?(id: string, remove: () => Promise<void>): Promise<void>;
   updateConfig?(update: ProxyConfigUpdate): Promise<ProxyConfig>;
 }
 
@@ -392,6 +396,7 @@ export class DevelopmentLaunchService {
     return grouped;
   }
 
+  /** 专用密钥只能归属已注册身份，先存系统钥匙串，等待独立授权命令，不初始化 CLI。 */
   async createCredential(input: {
     targetId: string;
     label: string;
@@ -400,6 +405,8 @@ export class DevelopmentLaunchService {
     agentScope?: string[];
   }): Promise<DevelopmentCredentialMetadata> {
     const target = await this.resolveCredentialTarget(input.targetId);
+    const owner = gatewayOwner(credentialScope(input.agentScope));
+    if (owner && !this.configProvider.getConfig().gatewayAgents?.some(agent => agent.id === owner)) throw new Error("GATEWAY_NOT_FOUND");
     validateSecret(input.secret);
     if (!await this.credentialStore.isAvailable()) throw new Error("CREDENTIAL_STORE_UNAVAILABLE");
     const metadata = createCredentialMetadata({
@@ -417,7 +424,7 @@ export class DevelopmentLaunchService {
     try {
       await this.credentials.upsert(metadata);
       try {
-        await this.reconcileTargetDefaults(target.id);
+        if (!owner) await this.reconcileTargetDefaults(target.id);
       } catch (error) {
         // 默认链写入失败时必须回滚刚落库的元数据；若元数据回滚本身失败，
         // 保留系统凭据，避免留下“元数据存在但真实密钥已删除”的不可用悬空引用。
@@ -467,23 +474,26 @@ export class DevelopmentLaunchService {
     let removed = 0;
     const failed: Array<{credentialId: string; code: string}> = [];
     for (const item of items) {
-      try {
-        for (const secretId of credentialSecretIds(item)) {
-          await this.credentialStore.delete(secretId);
-        }
+      let failure = "CREDENTIAL_DELETE_FAILED";
+      /** 系统库删除成功才移除元数据；两步都在同一目标删除保护范围内。 */
+      const remove = async () => {
+        for (const secretId of credentialSecretIds(item)) await this.credentialStore.delete(secretId);
         invalidateCredentialExistenceCache(item.id);
-      } catch (error) {
-        // 系统凭据删除失败时保留元数据，便于后续重试或人工定位，不能假报已清理。
-        failed.push({credentialId: item.id, code: stableCleanupErrorCode(error, "CREDENTIAL_DELETE_FAILED")});
-        continue;
-      }
-      try {
+        failure = "CREDENTIAL_METADATA_DELETE_FAILED";
         await this.credentials.remove(item.id);
+      };
+      try {
+        if (this.configProvider.withDeletedTargetKey) {
+          await this.configProvider.withDeletedTargetKey(targetId,item.id,remove);
+        } else {
+          await this.configProvider.reload();
+          if (findProxyTarget(this.configProvider.getConfig(),targetId) || gatewayOwner(item.agentScope)) throw new Error("GATEWAY_KEY_IN_USE");
+          await remove();
+        }
+        removed += 1;
       } catch (error) {
-        failed.push({credentialId: item.id, code: stableCleanupErrorCode(error, "CREDENTIAL_METADATA_DELETE_FAILED")});
-        continue;
+        failed.push({credentialId:item.id,code:stableCleanupErrorCode(error,failure)});
       }
-      removed += 1;
     }
     return failed.length > 0 ? {removed, failed} : {removed};
   }
@@ -501,6 +511,8 @@ export class DevelopmentLaunchService {
     await this.resolveCredentialTarget(input.targetId);
     const current = await this.credentials.find(input.credentialId);
     if (!current || current.targetId !== input.targetId) throw new Error("CREDENTIAL_NOT_FOUND");
+    // 专用密钥归属和内容不可就地改写，换钥使用新引用，旧缓存绝不会服务新授权。
+    if (gatewayOwner(current.agentScope) || gatewayOwner(credentialScope(input.agentScope))) throw new Error("GATEWAY_KEY_IMMUTABLE");
     const label = input.label === undefined || input.label.trim() === ""
       ? current.label
       : input.label.trim();
@@ -537,6 +549,7 @@ export class DevelopmentLaunchService {
     return updated;
   }
 
+  /** 专用凭据先在配置锁内排除引用，普通凭据沿用原默认项迁移逻辑。 */
   async deleteCredential(input: { targetId: string; credentialId: string }): Promise<void> {
     await this.resolveCredentialTarget(input.targetId);
     const metadata = await this.credentials.find(input.credentialId);
@@ -544,6 +557,16 @@ export class DevelopmentLaunchService {
     // 供应商至少需要保留一个密钥，否则 config-sync 会把供应商从 Codex/Claude 配置中剔除。
     const remaining = await this.credentials.list(input.targetId);
     if (remaining.length <= 1) throw new Error("CREDENTIAL_LAST_REQUIRED");
+    if (gatewayOwner(metadata.agentScope)) {
+      if (!this.configProvider.withUnusedGatewayKey) throw new Error("GATEWAY_KEY_IN_USE");
+      await this.configProvider.withUnusedGatewayKey(metadata.id, async () => {
+        if ((await this.credentials.list(input.targetId)).length <= 1) throw new Error("CREDENTIAL_LAST_REQUIRED");
+        await this.credentialStore.delete(metadata.id);
+        invalidateCredentialExistenceCache(metadata.id);
+        await this.credentials.remove(metadata.id);
+      });
+      return;
+    }
     for (const secretId of credentialSecretIds(metadata)) await this.credentialStore.delete(secretId);
     // 删除后失效缓存，避免全量同步预检在 TTL 内误报「凭据仍存在」。
     invalidateCredentialExistenceCache(metadata.id);

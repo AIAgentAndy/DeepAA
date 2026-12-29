@@ -181,6 +181,7 @@ function normalizeDevelopmentLaunchError(error: unknown): DevelopmentLaunchError
   return new DevelopmentLaunchError(code, status, detail);
 }
 
+/** 将稳定错误码转换成可操作的提示；自研授权错误不包含令牌、密钥或原始请求。 */
 function userMessage(code: string, detail?: string): string {
   const messages: Record<string, string> = {
     UNSUPPORTED_PLATFORM: "当前版本仅支持 macOS 和 Windows",
@@ -226,6 +227,14 @@ function userMessage(code: string, detail?: string): string {
     COMMAND_OUTPUT_TOO_LARGE: "系统命令输出超出限制，请重试",
     CREDENTIAL_LAST_REQUIRED: "每个供应商至少保留一条密钥，不能删除最后一条",
     CREDENTIAL_METADATA_TOO_LARGE: "密钥元数据超出存储上限，请精简后重试",
+    GATEWAY_INVALID: "请检查 Agent ID、令牌摘要和授权范围，避免保留名称、重复项或超出上限。",
+    GATEWAY_NOT_FOUND: "该自研 Agent 尚未登记，请刷新后重试。",
+    GATEWAY_ID_TAKEN: "该 Agent ID 已登记，请使用另一个 ID。",
+    GATEWAY_KEY_REQUIRED: "请选用归属此供应商和当前 Agent 的专用 API Key。",
+    GATEWAY_KEY_IMMUTABLE: "专用密钥不能共享或改写，请创建新密钥后重新授权。",
+    GATEWAY_KEY_IN_USE: "请先撤销引用此密钥的自研 Agent 授权，再删除。",
+    GATEWAY_ROUTE_UNAVAILABLE: "请核对目标启用状态、协议、价格映射和模型白名单。",
+    GATEWAY_CONFIG_LIMIT: "配置超过 1 MiB 上限，请缩小授权范围。",
     CREDENTIAL_NOT_ALLOWED_FOR_AGENT: "所选密钥不适用于当前 Agent，请重新选择",
     INVALID_CREDENTIAL_METADATA: "密钥元数据无效，请重试",
     INVALID_RATE_MULTIPLIER: "密钥倍率数值无效，请输入正数",

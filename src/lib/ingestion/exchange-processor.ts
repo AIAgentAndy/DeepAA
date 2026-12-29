@@ -15,6 +15,7 @@ import {
   type AgentStep,
   type AgentTurn,
 } from "../harness/agent";
+import {capturedClient} from "../harness/gateway-client";
 import { fingerprintAgent } from "../harness/fingerprint";
 import {
   diffContextSnapshots,
@@ -721,6 +722,7 @@ async function pricingFilesSignature(dataDir: string): Promise<string> {
   return stats.map(value => `${value?.mtimeMs ?? 0}:${value?.size ?? 0}`).join("|");
 }
 
+/** 在派生事务中落请求证据、轮次、步骤与金额。自研显式轮次可交错到达，重用历史轮次时不重开或关闭其他轮次。 */
 function writePreparedExchange(
   db: DeepaaDatabase,
   dataDir: string,
@@ -815,10 +817,13 @@ function writePreparedExchange(
     });
   }
 
-  const openTurn = findOpenTurn(db, writtenPath.threadId);
   const metadata = prepared.identityNativeTurnId
     ? {...agentTurnMetadata(hydrated), turnId: prepared.identityNativeTurnId}
     : agentTurnMetadata(hydrated);
+  // 自研线程内原生轮次可交错，T1 的迟到工具结果必须回到 T1，不关闭当前 T2。
+  const explicitTurn = metadata.turnId && capturedClient(hydrated.routing)
+    ? findClientTurn(db,writtenPath.threadId,metadata.turnId) : undefined;
+  const openTurn = explicitTurn ?? findOpenTurn(db, writtenPath.threadId);
   const agentName = fingerprintAgent(hydrated).agentName;
   let boundaryAction: AgentStep["requestAction"];
   let boundaryConfidence: Confidence;
@@ -1893,6 +1898,15 @@ function openTurnForExchange(
     segment_index: segmentIndex,
     step_count: 0,
   };
+}
+
+/** 通过 idx_turns_native 精确定位已有轮次，可复用已关闭轮次而不改变其开闭状态。 */
+function findClientTurn(db:DeepaaDatabase,threadId:string,turnId:string): OpenTurnRow | undefined {
+  return db.prepare(
+    `SELECT id, native_turn_id, segment_index, step_count FROM agent_turns
+     WHERE agent_thread_id = ? AND native_turn_id = ?
+     ORDER BY segment_index DESC, id DESC LIMIT 1`,
+  ).get(threadId,turnId) as OpenTurnRow | undefined;
 }
 
 function findOpenTurn(

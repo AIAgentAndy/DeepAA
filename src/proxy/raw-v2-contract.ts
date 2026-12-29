@@ -53,6 +53,8 @@ export interface CaptureRouting {
   clientCredentialId?: string;
   /** 请求来源 Agent（由 /{agent}/v1 路径解析），用于按 Agent 过滤与统计。 */
   agent?: string;
+  /** 由认证后的动态网关写入。即使授权已撤销，历史身份仍可独立还原。 */
+  gatewayClient?: true;
   /** 请求路径命中的真实 wire API；协议分类与能力判断以此为准。 */
   wireApi?: WireApi;
   /** 故障转移元数据；routing 的 targetId/model 等字段在转移发生时记录实际服务目标与模型。 */

@@ -71,6 +71,7 @@ export function captureWriterRuntimeState(): {
   };
 }
 
+/** 按白名单冻结 Raw v2 写入快照，保留自研身份标识和计费引用，绝不从代理配置附加秘密。 */
 function snapshotExchange(exchange: RawCapturedExchangeV2): RawCapturedExchangeV2 {
   return {
     schemaVersion: 2,
@@ -96,6 +97,7 @@ function snapshotExchange(exchange: RawCapturedExchangeV2): RawCapturedExchangeV
       // 实际注入的密钥 ID：派生时按它读取密钥价格倍率，缺失会回退默认倍率 1。
       clientCredentialId: exchange.routing.clientCredentialId,
       agent: exchange.routing.agent,
+      gatewayClient: exchange.routing.gatewayClient,
       wireApi: exchange.routing.wireApi,
       // 模型故障转移元数据：会话追踪/交互内容的「原模型 → 实际模型」依赖该字段。
       failover: exchange.routing.failover,

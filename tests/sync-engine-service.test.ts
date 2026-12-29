@@ -150,6 +150,22 @@ describe("套餐同步服务", () => {
     }
   });
 
+  test("专用网关密钥禁止被普通模型探测复用", async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.configStore.updateConfig({
+        targetPatch:{id:"target-1",target:{openaiUrl:"https://gateway.example/v1",presetId:undefined}},
+      });
+      const file = join(fixture.root,"development-credentials.json");
+      const keys = JSON.parse(await readFile(file,"utf8"));
+      keys.credentials[0].agentScope = ["gateway:private"];
+      await writeFile(file,JSON.stringify(keys));
+      await expect(fixture.service.discoverModels("target-1","cred-good")).rejects.toThrow("MODEL_DISCOVER_CREDENTIAL_INVALID");
+    } finally {
+      fixture.db.close();
+    }
+  });
+
   test("确认模型时自动保留本密钥未返回的既有模型，不同密钥的模型集合不互相覆盖", async () => {
     let probeCount = 0;
     const probeFetch = (async () => {

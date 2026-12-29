@@ -6008,3 +6008,46 @@ function storedArtifactText(
   assert.ok(text, `${table} 派生物应可解析（stepId=${stepId}）`);
   return text;
 }
+
+test("自研网关离线派生保留身份、工具及层级，跨身份与无会话请求隔离且计费幂等", async () => {
+  const fixture = await createSqliteFixture();
+  try {
+    const {db,dataDir} = fixture;
+    const source = seedIngestionSource(fixture,"captures/v2/independent.jsonl");
+    const processor = createExchangeProcessor({db,dataDir,pricingConfig:fixturePricingConfig()});
+    /** 不提供 V3 注册表，验证停止授权后的历史请求仍然可以按捕获证据派生。 */
+    const record = (sequence:number, agent:string, session?:string, thread?:string, parent?:string, turn="t1") => {
+      const raw = makeProcessorExchange({
+        sequence, threadId:"unused", wireApi:"responses",
+        headers:{"user-agent":"codex-tui/99.0","x-codex-turn-metadata":'{"turn_id":"wrong"}',
+          ...(session ? {"x-deepaa-session-id":session,"x-deepaa-turn-id":turn} : {}),
+          ...(thread ? {"x-deepaa-thread-id":thread} : {}),
+          ...(parent ? {"x-deepaa-parent-thread-id":parent} : {})},
+        input:sequence===3 ? [{type:"function_call_output",call_id:"lookup",output:"42"}]
+          : [{role:"user",content:[{type:"input_text",text:"question "+sequence}]}],
+        output:sequence===1 ? [{type:"function_call",call_id:"lookup",name:"query",arguments:"{}"}]
+          : [responseMessage("answer")],
+      });
+      raw.routing = {...raw.routing,agent,gatewayClient:true,routeMode:"model"};
+      return processInput(source, sequence*100, raw);
+    };
+    const first = record(1,"testagent","same");
+    for(const input of [first,record(2,"testagent","same",undefined,undefined,"t2"),record(3,"testagent","same"),
+      record(4,"testagent","same","worker"),record(5,"testagent","same","nested","worker"),
+      record(6,"other","same"),record(7,"other"),record(8,"other"), first]){
+      await processor.processExchangeRecord(input);
+    }
+    assert.equal(db.prepare("SELECT COUNT(*) FROM agent_sessions WHERE agent_name='testagent'").pluck().get(),1);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM agent_sessions WHERE agent_name='other'").pluck().get(),3);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM agent_sessions WHERE confidence='low'").pluck().get(),2);
+    assert.equal(db.prepare("SELECT MAX(depth) FROM thread_closure").pluck().get(),2);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM agent_turns WHERE native_turn_id='t2' AND status='open'").pluck().get(),1);
+    assert.equal(db.prepare("SELECT MAX(step_count) FROM agent_turns").pluck().get(),2);
+    assert.equal(db.prepare("SELECT status FROM tool_calls WHERE tool_use_id='lookup'").pluck().get(),"completed");
+    const ledger=db.prepare("SELECT COUNT(*) AS n,SUM(total_tokens) AS tokens,SUM(actual_cost_nano) AS cost FROM usage_ledger WHERE agent_name='testagent'").get();
+    assert.deepEqual({...ledger},{n:5,tokens:70,cost:85000});
+    assert.equal(db.prepare("SELECT COUNT(*) FROM usage_ledger").pluck().get(),8);
+  } finally {
+    await fixture.cleanup();
+  }
+});

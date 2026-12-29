@@ -10,6 +10,9 @@ import {AGENT_CATALOG, boundCompatibleTargetsForAgent, connectedAgents} from "@/
 import {ConnectAgentDialog} from "@/components/proxy-management/connect-agent-dialog";
 import {ProxyOnboardingWizard, type OnboardingStep} from "@/components/proxy-management/proxy-onboarding-wizard";
 import type {ModelDiscoverResponse} from "@/components/proxy-management/proxy-management-types";
+import {gatewayOwner} from "@/proxy/gateway-agents";
+import {GatewayAgentsTab} from "@/components/proxy-management/gateway-agents-tab";
+import type {GatewayAgentPatch} from "@/proxy/gateway-agents";
 import {ProxyAgentTab} from "@/components/proxy-management/proxy-agent-tab";
 import {ProxyBasicTab} from "@/components/proxy-management/proxy-basic-tab";
 import type {
@@ -56,6 +59,7 @@ const TABS = [
   {id: "info", label: "基础信息"},
   {id: "resources", label: "密钥与模型"},
   {id: "agent", label: "Agent 接入"},
+  {id: "gateway", label: "自研 Agent"},
 ] as const;
 
 type TabId = typeof TABS[number]["id"];
@@ -70,6 +74,7 @@ interface ProxyConfigMutationResponse {
   message?: string;
   saved?: boolean;
   applied?: boolean;
+  appliedRevision?: number;
 }
 
 interface NonceEnvelope {
@@ -153,6 +158,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
   }, [credentialsByTarget]);
   // 启用代理供应商需要供应商本身具备完整路由条件：协议 URL、支持的模型、系统密钥。
   // 缺少任一项时禁止勾选，并在开关下说明补齐路径，保证状态自洽。
+  const standardCredentials = allCredentials.filter(item => !gatewayOwner(item.agentScope));
   const targetCredentials = allCredentials.filter(item => item.targetId === selectedTarget?.id);
   const selectedPreset = selectedTarget ? resolveOfficialPresetForTarget(selectedTarget) : undefined;
   const selectedChannelBadge = (() => {
@@ -201,7 +207,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
 
   /** 固定流程中的第一个未完成步骤由领域规则统一解析，避免页面入口之间产生不同判断。 */
   function firstMissingOnboardingStep(target: ProxyTarget, agent?: AgentId): OnboardingStep | null {
-    return resolveProxyOnboardingStartStep({target, config, credentials: allCredentials, agent});
+    return resolveProxyOnboardingStartStep({target, config, credentials: standardCredentials, agent});
   }
 
   /** 打开分步引导：从“为指定 Agent 接入当前供应商”或全局流程的第一个未完成步骤开始。 */
@@ -879,6 +885,17 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
       : `当前供应商已纳入 ${agentLabel(agent)} CLI 目录。`);
   }
 
+  /** 与供应商编辑共享 nonce、版本和顺序队列。自研授权独立更新，不触发 CLI 同步。 */
+  async function applyGatewayPatch(gatewayAgentPatch: GatewayAgentPatch) {
+    setBusy(true);
+    try {
+      return await mutateProxyConfig({gatewayAgentPatch}, {preserveDraft:true});
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 新密钥保存后只刷新凭据与配置；专用密钥的实际访问由独立授权决定。 */
   async function createCredential(input: {label: string; secret: string; rateMultiplier: number; agentScope?: string[]}): Promise<string | undefined> {
     if (!selectedTarget || !selectedTargetPersisted) throw new Error("请先保存供应商，再新增密钥");
     setBusy(true);
@@ -1435,6 +1452,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
     });
   }
 
+  /** 保留原命令队列，动态接入只在精确版本被代理确认后提示已加载。 */
   async function mutateProxyConfig(
     payload: Record<string, unknown>,
     options: {preserveDraft: boolean},
@@ -1451,7 +1469,8 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
       }
       if (!response.ok || !body.config) throw new Error(body.message || errorMessageFromCode(body.error) || body.error || `HTTP ${response.status}`);
       applyServerConfig(body.config, options.preserveDraft);
-      return {config: body.config, applied: body.applied};
+      return {config: body.config, applied: payload.gatewayAgentPatch
+        ? body.applied === true && body.appliedRevision === body.config.revision : body.applied};
     });
   }
 
@@ -1560,7 +1579,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
         <aside className={`${styles.sidebar} ${sidebarOpen ? styles.sidebarOpen : ""}`}>
           <ProxyTargetSidebar
             targets={config.targets}
-            credentials={allCredentials}
+            credentials={standardCredentials}
             selectedTargetId={selectedTargetId}
             draftCreatedAt={draftCreatedAt}
             search={search}
@@ -1608,22 +1627,25 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
               </nav>
               <div id="proxy-tab-panel" className={styles.tabPanel} role="tabpanel" aria-labelledby={`proxy-tab-${activeTab}`}>
                 {activeTab === "info" ? (selectedTargetPersisted
-                  ? <ProxyOverviewTab key={selectedTarget.createdAt} config={config} target={selectedTarget} credentials={allCredentials} syncStatus={syncStatusByTarget[selectedTarget.id]} syncStatusReady={syncStatusReadyTargets.has(selectedTarget.id)} busy={busy} highlight={overviewHighlight} onStartOnboarding={() => {const first = firstMissingOnboardingStep(selectedTarget); if (first) setOnboardingStep({step: first});}} onRunSync={runConsoleSync} onSaveAccount={saveConsoleAccount} onSavePlanConfig={savePlanSyncConfig} onRunPlanSync={runPlanSync} onDeleteTarget={() => void deleteSelectedTarget()} onChangeSelectedTarget={updateSelectedTarget} onSaveTargetPatch={patchSelectedTarget} />
+                  ? <ProxyOverviewTab key={selectedTarget.createdAt} config={config} target={selectedTarget} credentials={standardCredentials} syncStatus={syncStatusByTarget[selectedTarget.id]} syncStatusReady={syncStatusReadyTargets.has(selectedTarget.id)} busy={busy} highlight={overviewHighlight} onStartOnboarding={() => {const first = firstMissingOnboardingStep(selectedTarget); if (first) setOnboardingStep({step: first});}} onRunSync={runConsoleSync} onSaveAccount={saveConsoleAccount} onSavePlanConfig={savePlanSyncConfig} onRunPlanSync={runPlanSync} onDeleteTarget={() => void deleteSelectedTarget()} onChangeSelectedTarget={updateSelectedTarget} onSaveTargetPatch={patchSelectedTarget} />
                   : basicTabElement) : null}
                 {activeTab === "resources" ? <ProxyResourcesTab key={selectedTarget.createdAt} target={selectedTarget} config={config} credentials={allCredentials} onDiscoverModels={discoverTargetModels} onConfirmDiscoveredModels={confirmTargetModels} onRefreshProviderCatalog={loadProviderCatalogReview} providerCatalogLoading={providerCatalogLoading} providerCatalogReview={selectedTargetPersisted ? providerCatalogReview : undefined} onConfirmProviderCatalogReview={confirmProviderCatalogReview} onCancelProviderCatalogReview={() => setProviderCatalogReview(undefined)} pricingModels={pricingModels} connectedAgents={connectedAgentsList} busy={busy} onSaveTargetPatch={patchSelectedTarget} onOpenPricingCenter={openPricingCenter} onCreateCredential={createCredential} onUpdateCredential={updateCredential} onDeleteCredential={deleteCredential} onUpdateCredentialScope={async (credentialId, agents) => { await updateCredential({credentialId, agentScope: agents}); }} onUnbindAgents={agents => unbindDroppedAgents(agents)} onSaveGlobalPrice={saveGlobalModelPrice} onRemoveGlobalPrice={removeGlobalModelPriceOverride} onSaveTargetPrice={saveTargetModelPriceOverride} onRemoveTargetPrice={removeTargetModelPriceOverride} /> : null}
-                {activeTab === "agent" ? <ProxyAgentTab key={selectedTarget.createdAt} config={config} target={selectedTarget} credentials={allCredentials} targetPersisted={selectedTargetPersisted} cliStatus={cliSyncStatus} onConnectAgent={agent => openOnboardingWizard(agent)} onUnbindAgent={agent => void unbindAgentTarget(agent, selectedTarget.id)} onSetDefault={setAgentDefaultTarget} onSetModel={setTargetDefaultModel} onSetCredential={setTargetDefaultCredential} onLaunch={agent => setDevelopmentTarget({target: selectedTarget, cli: agent})} onUpdateAliases={(_agent, aliases) => updateClaudeAliases("claude", aliases)} onSetCliForm={setAgentCliForm} /> : null}
+                {activeTab === "gateway" ? <GatewayAgentsTab key={selectedTarget.id}
+                  config={persistedConfig} target={selectedTarget} credentials={targetCredentials}
+                  busy={busy} onApply={applyGatewayPatch} onCreateKey={createCredential}/> : null}
+                {activeTab === "agent" ? <ProxyAgentTab key={selectedTarget.createdAt} config={config} target={selectedTarget} credentials={standardCredentials} targetPersisted={selectedTargetPersisted} cliStatus={cliSyncStatus} onConnectAgent={agent => openOnboardingWizard(agent)} onUnbindAgent={agent => void unbindAgentTarget(agent, selectedTarget.id)} onSetDefault={setAgentDefaultTarget} onSetModel={setTargetDefaultModel} onSetCredential={setTargetDefaultCredential} onLaunch={agent => setDevelopmentTarget({target: selectedTarget, cli: agent})} onUpdateAliases={(_agent, aliases) => updateClaudeAliases("claude", aliases)} onSetCliForm={setAgentCliForm} /> : null}
               </div>
             </>
           )}
         </section>
       </div>
 
-      {connectDialog ? <ConnectAgentDialog config={config} credentials={allCredentials} initialAgent={connectDialog.initialAgent} currentTargetId={connectDialog.currentTargetId} onTargetChange={targetId => void loadCredentials(targetId)} onClose={() => setConnectDialog(null)} onSave={saveAgentConnection} /> : null}
+      {connectDialog ? <ConnectAgentDialog config={config} credentials={standardCredentials} initialAgent={connectDialog.initialAgent} currentTargetId={connectDialog.currentTargetId} onTargetChange={targetId => void loadCredentials(targetId)} onClose={() => setConnectDialog(null)} onSave={saveAgentConnection} /> : null}
       {developmentTarget ? <DevelopmentLaunchDialog target={developmentTarget.target} cli={developmentTarget.cli} targetOptions={developmentTargetsForAgent(developmentTarget.cli)} localProxyBaseUrl={resolveGatewayBaseUrl(config.localProxyBaseUrl)} onClose={() => {setDevelopmentTarget(null); void reloadProxyConfig(true);}} onOpenPricingCenter={openPricingCenter} cliSyncEnabled={config.agentConnections[developmentTarget.cli]?.cliSyncEnabled !== false} onSetCliForm={performCliFormSwitch} /> : null}
       {onboardingStep && selectedTarget ? <ProxyOnboardingWizard
         target={selectedTarget}
         config={config}
-        credentials={allCredentials}
+        credentials={standardCredentials}
         pricingModels={pricingModels}
 
         busy={busy}
