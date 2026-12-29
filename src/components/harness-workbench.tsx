@@ -1,5 +1,6 @@
 "use client";
 
+import {ObservedAgent} from "@/components/observed-agent";
 import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
@@ -2073,7 +2074,7 @@ export function HarnessWorkbench({ tree, initialQuery, initialRange, retentionDa
                       onClick={() => toggleAgent(groupId)}
                     >
                       <span className="tree-dot" aria-hidden="true" />
-                      <span className="tree-label">{group.agentName}</span>
+                      <span className="tree-label"><ObservedAgent id={group.agentName} fallback={group.agentName}/></span>
                       <TreeNodeMeta
                         countLabel={`${group.sessions.length} session`}
                         endTime={latestSessionEndTime(group.sessions)}
@@ -3248,7 +3249,7 @@ function TreeSearchResults({
             <span className="tree-chevron-spacer" aria-hidden="true" />
             <span className="tree-row-main">
               <span className="tree-dot" aria-hidden="true" />
-              <span className="tree-label">{group.agentName}</span>
+              <span className="tree-label"><ObservedAgent id={group.agentName} fallback={group.agentName}/></span>
               <TreeNodeMeta
                 countLabel={`${group.sessions.length} session`}
                 endTime={latestSearchSessionEndTime(group.sessions)}

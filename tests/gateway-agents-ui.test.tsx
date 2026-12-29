@@ -1,6 +1,6 @@
 import {renderToStaticMarkup} from "react-dom/server";
 import {expect, test} from "vitest";
-import {GatewayAgentsTab} from "../src/components/proxy-management/gateway-agents-tab";
+import {AgentAccessWizard} from "../src/components/proxy-management/agent-access-wizard";
 import {generateGatewayToken, routeChoices} from "../src/lib/gateway-agents/client";
 import {createHash} from "node:crypto";
 import {createSqliteFixture} from "./helpers/sqlite-fixture";
@@ -22,26 +22,20 @@ function page(registered: boolean) {
   const gatewayAgents = registered
     ? [{id: "testagent", label: "研究助手", enabled: true, tokenHash: "a".repeat(64), grants: []}]
     : [];
-  const config = {gatewayAgents, localProxyBaseUrl: "http://127.0.0.1:12345", targets: [target]} as ProxyConfig;
+  const config = {agentConnections:{},gatewayAgents, localProxyBaseUrl: "http://127.0.0.1:12345", targets: [target]} as ProxyConfig;
   return renderToStaticMarkup(
-    <GatewayAgentsTab
-      target={target}
-      config={config}
-      busy={false}
-      credentials={[]}
-      onApply={async () => ({applied: true})}
-      onCreateKey={async () => undefined}
-    />,
+    <AgentAccessWizard targetId={target.id} config={config} credentials={[]} busy={false}
+       onClose={()=>{}} onSetup={()=>{}} onSave={async()=>({config})}/>,
   );
 }
 
 test("首次注册入口和未授权状态可区分，不展示校验摘要", () => {
-  expect(page(false)).toContain("创建 Agent");
+  expect(page(false)).toContain("新增自定义 Agent");
   const html = page(true);
   expect(html).toContain("研究助手");
-  expect(html).toContain("本目标未授权");
+  expect(html).toContain("待接入");
   expect(html).not.toContain("a".repeat(64));
-  expect(html).toContain("新建专用密钥");
+  expect(html).not.toContain("新建专用密钥");
 });
 test("只列有 URL、协议及价格的模型，令牌摘要可供网关验证", async () => {
   expect(routeChoices(target).map((item) => item.route.wireApi)).toEqual(["responses", "chat_completions"]);

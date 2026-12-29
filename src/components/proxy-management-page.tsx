@@ -11,7 +11,10 @@ import {ConnectAgentDialog} from "@/components/proxy-management/connect-agent-di
 import {ProxyOnboardingWizard, type OnboardingStep} from "@/components/proxy-management/proxy-onboarding-wizard";
 import type {ModelDiscoverResponse} from "@/components/proxy-management/proxy-management-types";
 import {gatewayOwner} from "@/proxy/gateway-agents";
-import {GatewayAgentsTab} from "@/components/proxy-management/gateway-agents-tab";
+import {AgentManager} from "@/components/proxy-management/agent-manager";
+import {AgentAccessWizard,type AccessContext} from "@/components/proxy-management/agent-access-wizard";
+import type {AccessPatch} from "@/lib/agent-bindings";
+import {isKnownAgentId} from "@/types";
 import type {GatewayAgentPatch} from "@/proxy/gateway-agents";
 import {ProxyAgentTab} from "@/components/proxy-management/proxy-agent-tab";
 import {ProxyBasicTab} from "@/components/proxy-management/proxy-basic-tab";
@@ -59,7 +62,6 @@ const TABS = [
   {id: "info", label: "基础信息"},
   {id: "resources", label: "密钥与模型"},
   {id: "agent", label: "Agent 接入"},
-  {id: "gateway", label: "自研 Agent"},
 ] as const;
 
 type TabId = typeof TABS[number]["id"];
@@ -104,6 +106,8 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
   const [activeTab, setActiveTab] = useState<TabId>("info");
   const [search, setSearch] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [manager,setManager]=useState<{id:string;targetId?:string}>();
+  const [access,setAccess]=useState<AccessContext>();
   const [connectDialog, setConnectDialog] = useState<{initialAgent?: AgentId; currentTargetId?: string} | null>(null);
   /** 分步引导状态：step 为当前步骤；agent 存在时表示“为指定 Agent 接入当前供应商”，步骤就绪度按该 Agent 判定。 */
   const [onboardingStep, setOnboardingStep] = useState<{
@@ -113,7 +117,10 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
     requireCredentialEntry?: boolean;
   } | null>(null);
   const [developmentTarget, setDevelopmentTarget] = useState<{target: ProxyTarget; cli: AgentId} | null>(null);
-  const [credentialsByTarget, setCredentialsByTarget] = useState<Record<string, CredentialItem[]>>({});
+  // 当前目标授权改变时立即递增水位，迟到的旧凭据响应绝不能使已撤销的权限复活。
+  const accessWriting=useRef(false);
+  const credentialEpoch=useRef(new Map<string,number>());
+  const [credentialsByTarget, setCredentialsByTarget] = useState<Record<string, (CredentialItem & {stale?:boolean})[]>>({});
   const [pricingModels, setPricingModels] = useState<ModelPriceEntry[]>([]);
   const [pricingSearch, setPricingSearch] = useState("");
   const [pricingModelLoading, setPricingModelLoading] = useState(false);
@@ -151,7 +158,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
   const allCredentials = useMemo(() => {
     const seen = new Set<string>();
     return Object.values(credentialsByTarget).flat().filter(item => {
-      if (seen.has(item.id)) return false;
+      if (item.stale || seen.has(item.id)) return false;
       seen.add(item.id);
       return true;
     });
@@ -239,6 +246,16 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
 
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
+    if(urlParams.get("connect")==="1"){
+      setAccess({});
+      urlParams.delete("connect");
+      window.history.replaceState(null,"",window.location.pathname+(urlParams.size?"?"+urlParams:""));
+    }
+    const manageId=urlParams.get("manageAgent");
+    if(manageId&&initialConfig.gatewayAgents?.some(item=>item.id===manageId)){
+      setManager({id:manageId});urlParams.delete("manageAgent");
+      window.history.replaceState(null,"",window.location.pathname+(urlParams.size?"?"+urlParams:""));
+    }
     const urlTargetId = urlParams.get("target");
     if (urlTargetId && initialConfig.targets.some(target => target.id === urlTargetId)) {
       setSelectedTargetId(urlTargetId);
@@ -885,7 +902,49 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
       : `当前供应商已纳入 ${agentLabel(agent)} CLI 目录。`);
   }
 
-  /** 与供应商编辑共享 nonce、版本和顺序队列。自研授权独立更新，不触发 CLI 同步。 */
+  /** 保存整个接入矩阵。动态身份不触发 CLI，真正包含预设时才同步并分开报告结果。 */
+  async function saveAccess(agentAccessPatch:AccessPatch){
+    if(persistedConfig.revision!==persistedConfigRef.current.revision)throw new Error("配置已更新，请重新确认授权范围。");
+    if(accessWriting.current)throw new Error("授权正在保存，请等待刷新后再修改。");
+    accessWriting.current=true;
+    setBusy(true);
+    try{
+      const saved=await mutateProxyConfig({agentAccessPatch},{preserveDraft:true});
+      await loadCredentialsBatch(agentAccessPatch.bindings.map(row=>row.targetId));
+      let warning:string|undefined;
+      if(agentAccessPatch.bindings.some(row=>isKnownAgentId(row.id))){
+        try{await syncCliConfiguration(false);}catch(cause){
+          warning="配置已保存，CLI 同步失败："+errorMessage(cause,"请稍后重试");
+        }
+      }
+      return {...saved,warning};
+    }finally{accessWriting.current=false;setBusy(false);}
+  }
+
+  /** 缺少前置资源时跳往选定供应商的配置页，绝不在错误目标上创建密钥。 */
+  function setupAccessTarget(id:string){
+    setAccess(undefined);
+    setManager(undefined);
+    setOnboardingStep(null);
+    if(!id){addTarget();return;}
+    selectTarget(id);
+    setActiveTab("resources");
+  }
+
+  /** 只检查已保存的网关地址，密钥在服务端校验后仅用于本机目录请求。 */
+  async function checkAccess(id:string,token:string){
+    const result=await nonceMutation("/api/gateway-agents/check","POST",{id,token});
+    return {processedCount:Number(result.processedCount),candidateCount:Number(result.candidateCount),limited:result.limited===true};
+  }
+
+  /** 所有入口共用同一向导，携带的目标与身份只决定第一步上下文。 */
+  function renderAccess(context:AccessContext){
+    return <AgentAccessWizard {...context} config={persistedConfig} credentials={allCredentials} busy={busy}
+      onClose={()=>{setAccess(undefined);setOnboardingStep(null);if(context.targetId)setActiveTab("agent");}}
+      onSave={saveAccess} onSetup={setupAccessTarget} onCheck={checkAccess} onManage={id=>{setAccess(undefined);setManager({id});}}/>;
+  }
+
+  /** 与供应商编辑共享 nonce、版本和顺序队列。自定义身份独立更新，不触发 CLI 同步。 */
   async function applyGatewayPatch(gatewayAgentPatch: GatewayAgentPatch) {
     setBusy(true);
     try {
@@ -1112,12 +1171,26 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
     }
   }
 
+  /** 先丢弃受影响的全部旧权限，再异步补拉。请求失败时保持未知，不回退旧凭据。 */
+  function invalidateAccessKeys(ids:readonly string[]){
+    for(const id of ids)credentialEpoch.current.set(id,(credentialEpoch.current.get(id)??0)+1);
+    setCredentialsByTarget(current=>{
+      const next={...current};
+      // 表格保留脱敏身份以维持行组件和输入草稿，所有业务选择立即排除 stale 项。
+      for(const id of ids)next[id]=(next[id]??[]).map(item=>({...item,stale:true,agentScope:[]}));
+      return next;
+    });
+  }
+
+  /** 单目标读取只接受本轮关联版本下的响应。 */
   async function loadCredentials(targetId: string): Promise<CredentialItem[]> {
     if (!targetId || !persistedConfig.targets.some(target => target.id === targetId)) return [];
+    const epoch=credentialEpoch.current.get(targetId);
     const response = await fetch(`/api/development-launch/credentials?targetId=${encodeURIComponent(targetId)}`, {cache: "no-store"});
     if (!response.ok) return [];
     const body = await response.json() as {items?: CredentialItem[]};
     const items = body.items || [];
+    if(epoch!==credentialEpoch.current.get(targetId))return [];
     setCredentialsByTarget(current => ({...current, [targetId]: items}));
     return items;
   }
@@ -1126,13 +1199,20 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
    *  单目标路径在选中供应商切换时仍会补拉，这里不弹提示不打断主流程。 */
   async function loadCredentialsBatch(targetIds: readonly string[]): Promise<void> {
     const ids = [...new Set(targetIds.filter(Boolean))];
+    if(ids.length>50){
+      for(let i=0;i<ids.length;i+=50)await loadCredentialsBatch(ids.slice(i,i+50));
+      return;
+    }
     if (ids.length === 0) return;
     try {
+      const epochs=new Map(ids.map(id=>[id,credentialEpoch.current.get(id)]));
       const response = await fetch(`/api/development-launch/credentials?targets=${encodeURIComponent(ids.join(","))}`, {cache: "no-store"});
       if (!response.ok) return;
       const body = await response.json() as {itemsByTarget?: Record<string, CredentialItem[]>};
       if (!body.itemsByTarget) return;
-      setCredentialsByTarget(current => ({...current, ...body.itemsByTarget}));
+      const fresh=Object.fromEntries(Object.entries(body.itemsByTarget).filter(([id])=>
+        epochs.has(id)&&epochs.get(id)===credentialEpoch.current.get(id)));
+      setCredentialsByTarget(current => ({...current, ...fresh}));
     } catch {
       // 网络层失败静默：选中目标的重拉链路兜底。
     }
@@ -1156,6 +1236,10 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
    */
   async function loadSyncOverview(targetIds: readonly string[]): Promise<void> {
     const ids = [...new Set(targetIds.filter(Boolean))];
+    if(ids.length>50){
+      for(let i=0;i<ids.length;i+=50)await loadSyncOverview(ids.slice(i,i+50));
+      return;
+    }
     if (ids.length === 0) return;
     try {
       const response = await fetch(
@@ -1164,7 +1248,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
       );
       if (!response.ok) return;
       const body = await response.json() as SyncOverviewPayload;
-      setSyncOverviewByTarget(Object.fromEntries(body.targets.map(item => [item.targetId, item])));
+      setSyncOverviewByTarget(current=>({...current,...Object.fromEntries(body.targets.map(item => [item.targetId, item]))}));
     } catch {
       // 概览是增强信息，读取失败不打断供应商管理主流程。
     }
@@ -1457,19 +1541,26 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
     payload: Record<string, unknown>,
     options: {preserveDraft: boolean},
   ): Promise<{config: ProxyConfig; applied?: boolean}> {
+    const version=persistedConfigRef.current.revision;
     return enqueueMutation(async () => {
+      if((payload.agentAccessPatch||payload.gatewayAgentPatch)&&persistedConfigRef.current.revision!==version){
+        throw new Error("配置已更新，请重新确认授权范围。");
+      }
       const {response, body: rawBody} = await nonceRequest("/api/proxy-config", "PUT", {
         ...payload,
         expectedRevision: persistedConfigRef.current.revision,
       });
       const body = rawBody as ProxyConfigMutationResponse;
       if (response.status === 409 || body.error === "CONFIG_REVISION_CONFLICT") {
-        await reloadProxyConfig(options.preserveDraft);
+        invalidateAccessKeys(persistedConfigRef.current.targets.map(t=>t.id));
+        const refreshed=await reloadProxyConfig(options.preserveDraft);
+        await loadCredentialsBatch(refreshed.targets.map(t=>t.id));
         throw new Error("配置已被其它页面更新，已刷新到最新版本，请重新确认本次修改。 ");
       }
       if (!response.ok || !body.config) throw new Error(body.message || errorMessageFromCode(body.error) || body.error || `HTTP ${response.status}`);
+      if(payload.agentAccessPatch)invalidateAccessKeys((payload.agentAccessPatch as AccessPatch).bindings.map(row=>row.targetId));
       applyServerConfig(body.config, options.preserveDraft);
-      return {config: body.config, applied: payload.gatewayAgentPatch
+      return {config: body.config, applied: (payload.gatewayAgentPatch || payload.agentAccessPatch)
         ? body.applied === true && body.appliedRevision === body.config.revision : body.applied};
     });
   }
@@ -1554,7 +1645,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
           <h1>供应商管理</h1>
           <p>支持各大官方预设供应商及各大三方自定义中转站。</p>
         </div>
-        <AgentEntryBadges config={config} onSelect={agent => {
+        <AgentEntryBadges config={config} onCustom={id=>setManager({id})} onSelect={agent => {
           const options = developmentTargetsForAgent(agent);
           const target = options.find(item => item.id === config.agentConnections[agent]?.defaultTargetId) ?? options[0];
           if (!target) {
@@ -1568,6 +1659,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
         }} />
         <div className={styles.inlineActions}>
           <button type="button" className={styles.sidebarToggle} onClick={() => setSidebarOpen(true)}><Menu size={16} /> Agent 与供应商</button>
+          <button type="button" className={styles.secondaryButton} onClick={()=>setAccess({})}><Plus size={16}/> 接入 Agent</button>
           <button type="button" className={styles.primaryButton} onClick={addTarget}><Plus size={16} /> 新建供应商</button>
         </div>
       </div>
@@ -1629,17 +1721,19 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
                 {activeTab === "info" ? (selectedTargetPersisted
                   ? <ProxyOverviewTab key={selectedTarget.createdAt} config={config} target={selectedTarget} credentials={standardCredentials} syncStatus={syncStatusByTarget[selectedTarget.id]} syncStatusReady={syncStatusReadyTargets.has(selectedTarget.id)} busy={busy} highlight={overviewHighlight} onStartOnboarding={() => {const first = firstMissingOnboardingStep(selectedTarget); if (first) setOnboardingStep({step: first});}} onRunSync={runConsoleSync} onSaveAccount={saveConsoleAccount} onSavePlanConfig={savePlanSyncConfig} onRunPlanSync={runPlanSync} onDeleteTarget={() => void deleteSelectedTarget()} onChangeSelectedTarget={updateSelectedTarget} onSaveTargetPatch={patchSelectedTarget} />
                   : basicTabElement) : null}
-                {activeTab === "resources" ? <ProxyResourcesTab key={selectedTarget.createdAt} target={selectedTarget} config={config} credentials={allCredentials} onDiscoverModels={discoverTargetModels} onConfirmDiscoveredModels={confirmTargetModels} onRefreshProviderCatalog={loadProviderCatalogReview} providerCatalogLoading={providerCatalogLoading} providerCatalogReview={selectedTargetPersisted ? providerCatalogReview : undefined} onConfirmProviderCatalogReview={confirmProviderCatalogReview} onCancelProviderCatalogReview={() => setProviderCatalogReview(undefined)} pricingModels={pricingModels} connectedAgents={connectedAgentsList} busy={busy} onSaveTargetPatch={patchSelectedTarget} onOpenPricingCenter={openPricingCenter} onCreateCredential={createCredential} onUpdateCredential={updateCredential} onDeleteCredential={deleteCredential} onUpdateCredentialScope={async (credentialId, agents) => { await updateCredential({credentialId, agentScope: agents}); }} onUnbindAgents={agents => unbindDroppedAgents(agents)} onSaveGlobalPrice={saveGlobalModelPrice} onRemoveGlobalPrice={removeGlobalModelPriceOverride} onSaveTargetPrice={saveTargetModelPriceOverride} onRemoveTargetPrice={removeTargetModelPriceOverride} /> : null}
-                {activeTab === "gateway" ? <GatewayAgentsTab key={selectedTarget.id}
-                  config={persistedConfig} target={selectedTarget} credentials={targetCredentials}
-                  busy={busy} onApply={applyGatewayPatch} onCreateKey={createCredential}/> : null}
-                {activeTab === "agent" ? <ProxyAgentTab key={selectedTarget.createdAt} config={config} target={selectedTarget} credentials={standardCredentials} targetPersisted={selectedTargetPersisted} cliStatus={cliSyncStatus} onConnectAgent={agent => openOnboardingWizard(agent)} onUnbindAgent={agent => void unbindAgentTarget(agent, selectedTarget.id)} onSetDefault={setAgentDefaultTarget} onSetModel={setTargetDefaultModel} onSetCredential={setTargetDefaultCredential} onLaunch={agent => setDevelopmentTarget({target: selectedTarget, cli: agent})} onUpdateAliases={(_agent, aliases) => updateClaudeAliases("claude", aliases)} onSetCliForm={setAgentCliForm} /> : null}
+                {activeTab === "resources" ? <ProxyResourcesTab staleCredentials={credentialsByTarget[selectedTarget.id]?.filter(item=>item.stale)} onAccess={saveAccess} key={selectedTarget.createdAt} target={selectedTarget} config={config} credentials={allCredentials} onDiscoverModels={discoverTargetModels} onConfirmDiscoveredModels={confirmTargetModels} onRefreshProviderCatalog={loadProviderCatalogReview} providerCatalogLoading={providerCatalogLoading} providerCatalogReview={selectedTargetPersisted ? providerCatalogReview : undefined} onConfirmProviderCatalogReview={confirmProviderCatalogReview} onCancelProviderCatalogReview={() => setProviderCatalogReview(undefined)} pricingModels={pricingModels} connectedAgents={connectedAgentsList} busy={busy} onSaveTargetPatch={patchSelectedTarget} onOpenPricingCenter={openPricingCenter} onCreateCredential={createCredential} onUpdateCredential={updateCredential} onDeleteCredential={deleteCredential} onUpdateCredentialScope={async (credentialId, agents) => { await updateCredential({credentialId, agentScope: agents}); }} onUnbindAgents={agents => unbindDroppedAgents(agents)} onSaveGlobalPrice={saveGlobalModelPrice} onRemoveGlobalPrice={removeGlobalModelPriceOverride} onSaveTargetPrice={saveTargetModelPriceOverride} onRemoveTargetPrice={removeTargetModelPriceOverride} /> : null}
+                {activeTab === "agent" ? <ProxyAgentTab onAccess={saveAccess} onManage={id=>setManager({id,targetId:selectedTarget.id})} busy={busy} key={selectedTarget.createdAt} config={config} target={selectedTarget} credentials={allCredentials} targetPersisted={selectedTargetPersisted} cliStatus={cliSyncStatus} onConnectAgent={agent => openOnboardingWizard(agent)} onConnectOthers={()=>setAccess({targetId:selectedTarget.id})} onUnbindAgent={agent => void unbindAgentTarget(agent, selectedTarget.id)} onSetDefault={setAgentDefaultTarget} onSetModel={setTargetDefaultModel} onSetCredential={setTargetDefaultCredential} onLaunch={agent => setDevelopmentTarget({target: selectedTarget, cli: agent})} onUpdateAliases={(_agent, aliases) => updateClaudeAliases("claude", aliases)} onSetCliForm={setAgentCliForm} /> : null}
               </div>
             </>
           )}
         </section>
       </div>
 
+      {manager?<AgentManager {...manager} config={persistedConfig} credentials={allCredentials} busy={busy}
+        onClose={()=>setManager(undefined)} onSetup={setupAccessTarget} onCheck={checkAccess}
+        onAdd={()=>{setManager(undefined);setAccess({agentId:manager.id});}}
+        onSave={saveAccess} onPatch={applyGatewayPatch}/>:null}
+      {access ? renderAccess(access) : null}
       {connectDialog ? <ConnectAgentDialog config={config} credentials={standardCredentials} initialAgent={connectDialog.initialAgent} currentTargetId={connectDialog.currentTargetId} onTargetChange={targetId => void loadCredentials(targetId)} onClose={() => setConnectDialog(null)} onSave={saveAgentConnection} /> : null}
       {developmentTarget ? <DevelopmentLaunchDialog target={developmentTarget.target} cli={developmentTarget.cli} targetOptions={developmentTargetsForAgent(developmentTarget.cli)} localProxyBaseUrl={resolveGatewayBaseUrl(config.localProxyBaseUrl)} onClose={() => {setDevelopmentTarget(null); void reloadProxyConfig(true);}} onOpenPricingCenter={openPricingCenter} cliSyncEnabled={config.agentConnections[developmentTarget.cli]?.cliSyncEnabled !== false} onSetCliForm={performCliFormSwitch} /> : null}
       {onboardingStep && selectedTarget ? <ProxyOnboardingWizard
@@ -1649,6 +1743,7 @@ export function ProxyManagementPage({initialConfig}: ProxyManagementPageProps) {
         pricingModels={pricingModels}
 
         busy={busy}
+        agentPanel={renderAccess({targetId:selectedTarget.id,agentId:onboardingStep.agent})}
         initialStep={onboardingStep.step}
         initialAgents={onboardingStep.agent ? [onboardingStep.agent] : undefined}
         requireCredentialEntry={onboardingStep.requireCredentialEntry === true}

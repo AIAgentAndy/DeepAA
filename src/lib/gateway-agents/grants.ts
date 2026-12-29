@@ -1,5 +1,6 @@
 import type {ProxyTarget} from "@/types";
 import {
+  CUSTOM_SCOPE_PREFIX,
   gatewayOwner,
   parseAgentPatch,
   type GatewayAgent,
@@ -16,7 +17,7 @@ interface KeyMetadata {
   agentScope?: readonly string[];
 }
 
-/** 自研身份只允许注入专属 API Key，禁止订阅透传和 CLI 共享凭据。 */
+/** 仅用于旧版独占凭据的兼容判定。新关联可显式选择同一供应商的普通 API Key。 */
 export function dedicatedKey(key: KeyMetadata, targetId: string, id: string): boolean {
   return key.targetId === targetId && key.kind === "api_key" && gatewayOwner(key.agentScope) === id;
 }
@@ -43,7 +44,8 @@ function assertGrant(grant: GatewayGrant, id: string, targets: ProxyTarget[], ke
   if (!target || !grant.routes.every((route) => gatewayRouteAvailable(target, route)))
     throw new Error("GATEWAY_ROUTE_UNAVAILABLE");
   const matches = keys.filter((key) => key.id === grant.credentialId);
-  if (matches.length !== 1 || !dedicatedKey(matches[0]!, target.id, id)) throw new Error("GATEWAY_KEY_REQUIRED");
+  const key=matches[0];
+  if (matches.length!==1||!key||!(dedicatedKey(key,target.id,id)||(key.targetId===target.id&&key.kind==="api_key"&&key.agentScope?.includes(CUSTOM_SCOPE_PREFIX+id))))throw new Error("GATEWAY_KEY_REQUIRED");
 }
 
 /** 独立授权命令只改目标 Agent。重启用时复核所有授权，撤销不依赖已删除的外部资源。 */
@@ -58,10 +60,16 @@ export function applyAgentPatch(
   const item = next.find((agent) => agent.id === patch.id);
   if (patch.action === "create") {
     if (item) throw new Error("GATEWAY_ID_TAKEN");
-    return [...next, {id: patch.id, label: patch.label, tokenHash: patch.tokenHash, enabled: true, grants: []}];
+    return [...next, {id: patch.id, label: patch.label, tokenHash: patch.tokenHash, enabled: true, grants: [],...(patch.icon?{icon:patch.icon}:{}),...(patch.protocols?{protocols:patch.protocols}:{})}];
   }
   if (!item) throw new Error("GATEWAY_NOT_FOUND");
-  if (patch.action === "rotate") item.tokenHash = patch.tokenHash;
+  if(patch.action==="profile"){
+    if(item.grants.some(grant=>grant.routes.some(route=>!patch.protocols.includes(route.wireApi))))throw new Error("GATEWAY_PROTOCOL_IN_USE");
+    item.label=patch.label;
+    item.protocols=patch.protocols;
+    if(patch.icon)item.icon=patch.icon;else delete item.icon;
+  }
+  else if (patch.action === "rotate") item.tokenHash = patch.tokenHash;
   else if (patch.action === "setEnabled") {
     if (patch.enabled) for (const grant of item.grants) assertGrant(grant, item.id, targets, keys);
     item.enabled = patch.enabled;
@@ -69,6 +77,7 @@ export function applyAgentPatch(
     item.grants = item.grants.filter((grant) => grant.targetId !== patch.targetId);
     if (patch.action === "grant") {
       const {targetId, credentialId, routes} = patch;
+      if (item.protocols && patch.routes.some(route=>!item.protocols!.includes(route.wireApi))) throw new Error("GATEWAY_ROUTE_UNAVAILABLE");
       assertGrant(patch, item.id, targets, keys);
       item.grants.push({targetId, credentialId, routes});
     }

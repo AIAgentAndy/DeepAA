@@ -1,3 +1,6 @@
+import {CustomAgentCard} from "./custom-agent-card";
+import type {SaveAccess} from "./agent-access-wizard";
+import {agentDirectory,boundIds,compatibleRoutes} from "@/lib/agent-directory";
 import {Cable, CheckCircle2, SquareTerminal} from "lucide-react";
 import {ConfigFilePreview} from "@/components/proxy-management/config-file-preview";
 import {AgentLocalSourceStatus} from "@/components/agent-local-source-status";
@@ -12,6 +15,9 @@ import {agentScopeIncludes, type AgentId, type ProxyConfig, type ProxyTarget} fr
 import styles from "./proxy-management.module.css";
 
 interface ProxyAgentTabProps {
+  onAccess?:SaveAccess;
+  onManage?:(id:string)=>void;
+  busy?:boolean;
   config: ProxyConfig;
   target: ProxyTarget;
   credentials: CredentialItem[];
@@ -19,6 +25,7 @@ interface ProxyAgentTabProps {
   /** 供应商是否已保存：未保存的草稿尚无协议/模型/密钥，不展示 Agent 配置。 */
   targetPersisted: boolean;
   /** 打开「接入 Agent」弹窗（可选预选 Agent）。 */
+  onConnectOthers?:()=>void;
   onConnectAgent: (agent?: AgentId) => void;
   /** 解除当前供应商与 Agent 的绑定；默认供应商必须先切换。 */
   onUnbindAgent: (agent: AgentId) => void;
@@ -57,21 +64,22 @@ export function ProxyAgentTab(props: ProxyAgentTabProps) {
     targetHasProtocolForAgent(target, entry.id)
     && wireApiCompatibleModelsForTarget(target, entry.id).length > 0
     && !connected.includes(entry));
+  const dynamic=agentDirectory(config).filter(entry=>entry.kind==="custom");
+  const custom=dynamic.filter(entry=>boundIds(config,entry.id).includes(target.id));
+  const candidates=[...connectable,...dynamic.filter(entry=>!custom.includes(entry)&&entry.enabled&&compatibleRoutes(target,entry).length)];
   if (!props.targetPersisted) {
     return <div className={styles.tabStack}><p className={styles.emptyCompact}>请先保存供应商并完成基础配置；保存后会引导接入 Agent，这里将展示当前供应商支持的 Agent 配置。</p></div>;
   }
   return <div className={styles.tabStack}>
-    {connected.length === 0 ? <p className={styles.emptyCompact}>当前供应商尚未接入任何 Agent。已准备好协议、兼容模型和密钥后，可在下方「接入其他 Agent」中完成接入。</p> : connected.map(entry => <AgentCard key={entry.id} agent={entry.id} {...props} />)}
+    {connected.length === 0 && custom.length===0 ? <p className={styles.emptyCompact}>当前供应商尚未接入任何 Agent。已准备好协议、兼容模型和密钥后，可在下方「接入其他 Agent」中完成接入。</p> : connected.map(entry => <AgentCard key={entry.id} agent={entry.id} {...props} />)}
+    {props.onAccess&&props.onManage?custom.map(entry=><CustomAgentCard key={entry.id} entry={entry} config={config} target={target} credentials={credentials} busy={!!props.busy} onSave={props.onAccess!} onManage={props.onManage!}/>):null}
     <section className={styles.card}>
-      <header className={styles.cardHeader}><div><h3>接入其他 Agent</h3><p>让更多 Agent 使用当前供应商；点击后进入分步引导，自动检测已完成与待补齐的模型、密钥和接入配置。</p></div>{connectable.length > 0 ? <button type="button" className={styles.primaryButton} onClick={() => props.onConnectAgent(connectable[0]?.id)}><Cable size={16} /> 接入其他 Agent</button> : connected.length > 0 ? <span className={`${styles.badge} ${styles.badgeReady}`}>已支持全部可用 Agent</span> : <button type="button" className={styles.secondaryButton} onClick={() => props.onConnectAgent()}><Cable size={16} /> 重新检测并接入 Agent</button>}</header>
-      {connectable.length === 0
-        ? supportedByTarget.length > 0
-          ? <p className={styles.muted}>当前供应商支持的 Agent 均已接入（{supportedByTarget.map(entry => entry.label).join("、")}）；未来新增 Agent 会出现在这里。</p>
-          : connected.length > 0
-            ? <p className={styles.muted}>当前供应商已有 Agent 接入关系，但仍有协议、模型或密钥待补齐；补齐后可继续使用。</p>
-            : <p className={styles.muted}>当前供应商尚无与任何 Agent 协议兼容的模型：请先在「基础配置」确认协议上游 URL（Claude 系模型需要 Anthropic 协议 URL，GPT/o 系列需要 OpenAI 协议 URL），或点击「重新检测并接入 Agent」重探模型——模型协议能力会按当前 URL 重新推断。</p>
-        : <p className={styles.muted}>尚未接入的 Agent：{connectable.map(entry => entry.label).join("、")}。</p>}
-    </section>
+      <header className={styles.cardHeader}><div><h3>接入其他 Agent</h3><p>选择预设 Agent、已创建的自定义 Agent，或在这里新增。</p></div>
+        <button type="button" className={styles.primaryButton} onClick={()=>props.onConnectOthers?.()}><Cable size={16}/> 接入其他 Agent</button>
+      </header>
+      {candidates.length?<p className={styles.muted}>尚未接入的 Agent：{candidates.map(entry=>entry.label).join("、")}</p>:null}
+      {!connectable.length && supportedByTarget.length>0?<p className={styles.muted}>当前可用的预设均已接入，仍可新增自定义 Agent。</p>:null}
+        </section>
   </div>;
 }
 

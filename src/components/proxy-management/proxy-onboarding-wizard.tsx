@@ -42,6 +42,7 @@ interface ProxyOnboardingWizardProps {
   credentials: CredentialItem[];
   pricingModels: ModelPriceEntry[];
   busy: boolean;
+  agentPanel?: React.ReactNode;
   initialStep: OnboardingStep;
   initialAgents?: AgentId[];
   /** 新建供应商为 true：即使同路由 ID 存在历史缓存，也不能跳过本次密钥录入。 */
@@ -68,7 +69,7 @@ export function ProxyOnboardingWizard({
   credentials,
   pricingModels,
   busy,
-  initialStep,
+  initialStep, agentPanel,
   initialAgents,
   requireCredentialEntry = false,
   onDiscoverModels,
@@ -196,10 +197,12 @@ export function ProxyOnboardingWizard({
   const canSkipDiscovery = skipDiscoveryAgents.length > 0 && target.supportedModels.length > 0;
 
   useEffect(() => {
+    if(step==="agent"&&agentPanel)return;
+    /** 交给公共向导后停用外层快捷键，避免下拉框的 Esc 穿透。 */
     const handleKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") closeRef.current(); };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [step,agentPanel]);
 
   // 恢复已有供应商时，异步凭据加载完成后可自动进入下一必要步骤；
   // 新建供应商必须等待用户明确保存本次首个密钥，不能复用历史同 ID 缓存。
@@ -521,6 +524,8 @@ export function ProxyOnboardingWizard({
     }
   }
 
+  // 供应商密钥、模型准备完毕后转入全局同款向导，沿用当前目标和已保存凭据。
+  if(step==="agent"&&agentPanel)return <>{agentPanel}</>;
   const currentIndex = steps.findIndex(item => item.id === step);
   return <div className={styles.wizardBackdrop} role="presentation" onMouseDown={event => {if (event.currentTarget === event.target) onClose();}}>
     <section className={styles.wizard} role="dialog" aria-modal="true" aria-labelledby="onboarding-title">

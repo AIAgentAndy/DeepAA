@@ -6,6 +6,10 @@ import {isValidGatewayTargetId} from "./gateway-prefix";
 export interface GatewayAgent {
   id: string;
   label: string;
+  /** 已登记的客户端协议上限；旧配置允许选用三协议，运行时仍严格受逐条授权约束。 */
+  protocols?: WireApi[];
+  /** 本地缩略图，仅允许通过受控格式校验后的值。 */
+  icon?: string;
   enabled: boolean;
   tokenHash: string;
   grants: GatewayGrant[];
@@ -20,15 +24,22 @@ export interface GatewayRoute {
   wireApi: WireApi;
 }
 export type GatewayAgentPatch =
-  | {action: "create"; id: string; label: string; tokenHash: string}
+  | {action: "create"; id: string; label: string; tokenHash: string; protocols?:WireApi[];icon?:string}
+  | {action:"profile";id:string;label:string;protocols:WireApi[];icon?:string}
   | {action: "rotate"; id: string; tokenHash: string}
   | {action: "setEnabled"; id: string; enabled: boolean}
   | ({action: "grant"; id: string} & GatewayGrant)
   | {action: "revoke"; id: string; targetId: string};
 
 export const GATEWAY_TOKEN_PREFIX = "daa_gw_";
+/** 普通共享密钥的动态适用范围与旧版永久专用归属分开编码。 */
+export const CUSTOM_SCOPE_PREFIX = "custom:";
 export const GATEWAY_SCOPE_PREFIX = "gateway:";
+/** 页面、配置校验和路由编译共用相同上限，避免向导允许选择服务端必然拒绝的范围。 */
+export const GATEWAY_AGENT_LIMIT = 64;
+export const GATEWAY_TARGET_LIMIT = 16;
 export const GATEWAY_ROUTE_LIMIT = 128;
+export const ACCESS_BATCH_LIMIT = 64;
 export const GATEWAY_BINDINGS: readonly AgentWireBinding[] = [
   {wireApi: "responses", protocol: "openai", gatewayPath: "/v1/responses"},
   {wireApi: "chat_completions", protocol: "openai", gatewayPath: "/v1/chat/completions"},
@@ -86,7 +97,7 @@ function uniqueList<T>(value: unknown, limit: number, parse: (row: unknown) => T
 }
 
 /** 价格中心运行时模型 ID 保持原值，协议必须来自受支持的网关绑定。 */
-function parseRoute(value: unknown): GatewayRoute {
+export function parseRoute(value: unknown): GatewayRoute {
   fields(value, "modelId wireApi");
   const {modelId, wireApi} = value;
   const binding = GATEWAY_BINDINGS.find((item) => item.wireApi === wireApi);
@@ -114,7 +125,7 @@ function parseGrant(value: unknown): GatewayGrant {
     JSON.stringify([item.modelId, item.wireApi]),
   );
   const {credentialId} = value;
-  check(routes.length > 0 && typeof credentialId === "string" && /^[a-zA-Z0-9_-]{1,128}$/u.test(credentialId));
+  check(routes.length > 0 && typeof credentialId === "string" && /^[a-zA-Z0-9._-]{1,128}$/u.test(credentialId));
   return {targetId: targetKey(value.targetId), credentialId, routes};
 }
 
@@ -130,22 +141,53 @@ function agentLabel(value: unknown): string {
   return value.trim();
 }
 
+/** 协议能力仅是可选上限，实际授权需逐模型确认。 */
+export function parseProtocols(value: unknown): WireApi[] {
+  const allowed = uniqueList(value, GATEWAY_BINDINGS.length, item => {
+    const binding = GATEWAY_BINDINGS.find(b=>b.wireApi===item);
+    check(binding);
+    return binding.wireApi;
+  }, item=>item);
+  check(allowed.length>0);
+  return allowed;
+}
+
+/** 只接收浏览器重编码的 48×48 PNG，禁止远程 URL、SVG 和无限制的内嵌原图。 */
+function profileIcon(value:unknown):string{
+  const prefix="data:image/png;base64,";
+  check(typeof value==="string" && value.length<=14336 && value.startsWith(prefix));
+  const encoded=value.slice(prefix.length);
+  check(/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)&&encoded.length%4===0);
+  const bytes=atob(encoded);
+  check(bytes.startsWith("\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x30\0\0\0\x30")
+    &&bytes.includes("IDAT")&&bytes.endsWith("\0\0\0\0IEND\xae\x42\x60\x82"));
+  return value;
+}
+
+/** 可选头像在创建、编辑、读盘走同一校验。 */
+function iconField(value:Record<string,unknown>){
+  return value.icon===undefined ? {} : {icon:profileIcon(value.icon)};
+}
+
 /** 读取一条持久化身份定义；禁用状态保留授权以便管理员重新检查。 */
 function parseDefinition(value: unknown): GatewayAgent {
-  fields(value, "id label enabled tokenHash grants");
+  check(value && typeof value === "object");
+  fields(value, "id label enabled tokenHash grants" + (Object.hasOwn(value, "protocols") ? " protocols" : "")+(Object.hasOwn(value,"icon")?" icon":""));
+
   check(isGatewayClientId(value.id) && typeof value.enabled === "boolean");
   return {
     id: value.id,
-    label: agentLabel(value.label),
+    label: agentLabel(value.label),...iconField(value),
+    ...(Object.hasOwn(value,"protocols") ? {protocols:parseProtocols(value.protocols)} : {}),
     enabled: value.enabled,
     tokenHash: tokenDigest(value.tokenHash),
-    grants: uniqueList(value.grants, 16, parseGrant, (grant) => grant.targetId),
+    grants: uniqueList(value.grants, GATEWAY_TARGET_LIMIT, parseGrant, (grant) => grant.targetId),
   };
 }
 
 /** Web 与代理共用同一 V3 解码契约，旧配置无此字段时不增加任何身份。 */
 export function parseGatewayAgents(value: unknown): GatewayAgent[] {
-  const agents = uniqueList(value === undefined ? [] : value, 64, parseDefinition, (agent) => agent.id);
+  const agents = uniqueList(value === undefined ? [] : value, GATEWAY_AGENT_LIMIT, parseDefinition, (agent) => agent.id);
   check(new Set(agents.map((agent) => agent.tokenHash)).size === agents.length);
   return agents;
 }
@@ -158,8 +200,11 @@ export function parseAgentPatch(input: unknown): GatewayAgentPatch {
   const {action, id} = value;
   switch (action) {
     case "create":
-      fields(value, "action id label tokenHash");
-      return {action, id, label: agentLabel(value.label), tokenHash: tokenDigest(value.tokenHash)};
+      fields(value,"action id label tokenHash"+(Object.hasOwn(value,"protocols")?" protocols":"")+(Object.hasOwn(value,"icon")?" icon":""));
+      return {action, id, label: agentLabel(value.label), ...iconField(value),tokenHash: tokenDigest(value.tokenHash),...(Object.hasOwn(value,"protocols")?{protocols:parseProtocols(value.protocols)}:{})};
+    case "profile":
+      fields(value,"action id label protocols"+(Object.hasOwn(value,"icon")?" icon":""));
+      return {action,id,label:agentLabel(value.label),protocols:parseProtocols(value.protocols),...iconField(value)};
     case "rotate":
       fields(value, "action id tokenHash");
       return {action, id, tokenHash: tokenDigest(value.tokenHash)};

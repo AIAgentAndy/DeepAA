@@ -1,0 +1,137 @@
+.stack,
+.box {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  min-width: 0;
+}
+.box,
+.tile {
+  border: 1px solid var(--pm-border);
+  background: var(--pm-surface);
+  border-radius: 12px;
+  padding: 15px;
+  font-size: 13px;
+  color: var(--pm-ink);
+}
+.box p,
+.stack p {
+  margin: 0;
+}
+.muted,
+.warning {
+  color: var(--pm-muted);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.warning {
+  color: var(--pm-warning);
+}
+.columns,
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 12px;
+}
+.tile,
+.row,
+.protocols,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tile {
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  flex-wrap: nowrap;
+  padding: 12px;
+}
+.tile:hover:not(:disabled),
+.tile[aria-pressed="true"] {
+  border-color: var(--pm-accent);
+  background: color-mix(in srgb, var(--pm-accent) 6%, var(--pm-surface));
+}
+.tile:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.tile > span {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tile small {
+  font-size: 11px;
+  color: var(--pm-muted);
+}
+.tile > svg {
+  color: var(--pm-accent);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.actions {
+  justify-content: flex-end;
+}
+.protocols {
+  border: 1px solid var(--pm-border);
+  border-radius: 10px;
+  color: var(--pm-ink);
+  padding: 12px;
+  font-size: 12px;
+}
+.protocols label,
+.row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.row {
+  justify-content: space-between;
+  font-size: 13px;
+}
+.stack input[type="checkbox"] {
+  accent-color: var(--pm-accent);
+}
+.avatar {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  flex-shrink: 0;
+  border-radius: 8px;
+}
+.fallback {
+  display: inline-grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--accent);
+  font-weight: 750;
+  font-size: 17px;
+}
+.dialog {
+  width: min(760px, 100%);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+.dialog > .stack {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 14px;
+}
+.dialog > footer {
+  border-top: 1px solid var(--pm-border);
+  padding: 14px 20px;
+  margin: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.box .box {
+  padding: 0;
+  border: 0;
+}

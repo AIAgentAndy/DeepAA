@@ -650,7 +650,7 @@ describe("代理管理 V3 页面结构", () => {
     const page = await readFile("src/components/proxy-management-page.tsx", "utf8");
     // 未接入的 Agent 有「接入 X」主按钮和说明，默认模型/密钥下拉只对接入后展示。
     expect(agentTab).toContain("接入其他 Agent");
-    expect(agentTab).toContain("已支持全部可用 Agent");
+    expect(agentTab).toContain("仍可新增自定义 Agent");
     expect(agentTab).toContain("targetSupportsAgent");
     expect(agentTab).toContain("targetPersisted");
     expect(agentTab).toContain("当前供应商尚未接入任何 Agent");
@@ -664,7 +664,9 @@ describe("代理管理 V3 页面结构", () => {
     expect(agentTab).toContain("cliStatus");
     expect(agentTab).toContain("接入 {label}");
     expect(page).toContain("onConnectAgent={agent => openOnboardingWizard(agent)}");
-    expect(agentTab).toContain("onConnectAgent(connectable[0]?.id)");
+    expect(agentTab).toContain("props.onConnectOthers");
+    expect(page).toContain("onConnectOthers={()=>setAccess({targetId:selectedTarget.id})}");
+    expect(page).not.toContain('id: "gateway", label: "自研 Agent"');
     // 链接中的目标不存在时提示回退，避免用户以为在看旧目标。
     expect(page).toContain("链接中的供应商");
     expect(page).toContain("在当前配置中不存在，已切换到");

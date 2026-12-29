@@ -1,0 +1,15 @@
+.name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.name > img,
+.name > b {
+  height: 16px;
+  width: 16px;
+  font-size: 11px;
+  border-radius: 4px;
+}

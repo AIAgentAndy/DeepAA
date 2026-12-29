@@ -24,6 +24,7 @@ const agents = [
   {id: "testagent", name: "课堂助手", model: "deepseek-flash", wire: "responses", path: "responses"},
   {id: "research-agent", name: "研究助手", model: "research-chat", wire: "chat_completions", path: "chat/completions"},
 ];
+const providers=[{id:targetId,name:"演练供应商"},{id:"bigmodel.cn",name:"智谱演练"},{id:"relay.example",name:"中转站演练"}];
 const children = [];
 const hits = [];
 const issues = [];
@@ -34,9 +35,9 @@ let db;
 /** 构造无真实账户信息的可计费响应，请求上限也在接收过程中检查。 */
 const upstream = createServer(async (req, res) => {
   try {
-    const agent = agents.find((item) => req.url === "/v1/" + item.path);
+    const agent = agents.find((item) => req.url.endsWith("/v1/" + item.path));
     assert.ok(agent);
-    assert.equal(req.headers.authorization, "Bearer upstream-" + agent.id);
+    assert.ok(["Bearer upstream-primary","Bearer upstream-second"].includes(req.headers.authorization));
     assert.equal(req.headers["x-deepaa-session-id"], undefined);
     let body = "";
     for await (const chunk of req) {
@@ -44,7 +45,7 @@ const upstream = createServer(async (req, res) => {
       assert.ok(Buffer.byteLength(body) < 8192);
     }
     assert.equal(JSON.parse(body).model, agent.model);
-    hits.push(agent.id);
+    hits.push(req.headers.authorization==="Bearer upstream-second"?"second":"primary");
     res.writeHead(200, {"content-type": "application/json"});
     res.end(
       JSON.stringify(
@@ -156,53 +157,53 @@ async function ask(base, agent, token, turn = "one", model = agent.model) {
   return response.status;
 }
 
-/** 通过真实控件创建身份，明文令牌只在内存传递，截图前隐藏。 */
-async function register(agent, index) {
-  if (index) await page.getByRole("button", {name: "新增 Agent", exact: true}).click();
-  await page.getByLabel("Agent ID", {exact: false}).fill(agent.id);
-  await page.getByLabel("显示名称", {exact: false}).fill(agent.name);
-  await page.getByRole("button", {name: "创建 Agent", exact: true}).click();
-  const token = await page.getByLabel("本地访问令牌", {exact: true}).inputValue();
-  assert.match(token, /^daa_gw_[a-f0-9]{64}$/u);
-  await page.getByRole("button", {name: "我已保存，隐藏令牌"}).click();
+/** 所有交互按可访问名称驱动，不以元素层级或样式猜测授权结果。 */
+function button(name){return page.getByRole("button",{name,exact:true});}
+
+/** 从不同入口创建身份。第一身份一次关联三个目标，第二身份现场创建并复用已有密钥。 */
+async function register(agent,index){
+  if(index){
+    await page.getByRole("tab",{name:"Agent 接入",exact:true}).click();
+    await button("接入其他 Agent").click();
+  }else await button("接入 Agent").click();
+  await button("新增自定义 Agent").click();
+  await page.getByLabel("Agent 名称",{exact:true}).fill(agent.name);
+  await page.getByLabel("Agent ID",{exact:true}).fill(agent.id);
+  if(index===0){
+    await page.locator('input[type="file"]').setInputFiles(join(root,"public/agent-logos/codex.png"));
+    await button("移除图标").waitFor();
+  }
+  await page.getByLabel(index===0?"OpenAI Chat Completions":"OpenAI Responses",{exact:true}).uncheck();
+  await button("下一步").click();
+  if(!index){
+    for(const provider of providers)await page.getByText(provider.name+" · "+provider.id,{exact:true}).click();
+    await button("下一步").click();
+  }
+  const section=page.getByRole("region",{name:agent.name+" · 演练供应商"});
+  await section.getByRole("button",{name:"可用密钥"}).click();
+  await button("全选").click();
+  await section.getByRole("button",{name:"可用密钥"}).click();
+  await section.getByRole("combobox",{name:"默认密钥"}).selectOption(index?"fixture-second":"fixture-primary");
+  if(!index)await page.getByRole("dialog").screenshot({path:join(root,"test-results","agent-wizard.png")});
+  await button("核对配置").click();
+  await button("确认接入").click();
+  const token=await page.getByLabel("DeepAA API Key",{exact:true}).inputValue();
+  assert.ok(/^daa_gw_[a-f0-9]{64}$/u.test(token));
+  await button("检查连接").click();
+  await page.getByText(/本地网关认证通过/).first().waitFor();
+  await button("完成").click();
   return token;
 }
 
-/** 只勾选一个明确的模型协议对，复用网站多选器的收起提交行为。 */
-async function authorize(agent) {
-  const keys = page.getByRole("combobox", {name: "专用 API Key", exact: true});
-  await keys.selectOption("fixture-" + agent.id);
-  assert.equal(await keys.locator("option").count(), 2);
-  await page.getByRole("button", {name: "模型与协议", exact: true}).click();
-  await page.getByText(agent.model + " · " + agent.wire, {exact: true}).click();
-  await page.getByRole("heading", {name: "连接配置"}).click();
-  await page.getByRole("button", {name: "保存授权", exact: true}).click();
-  await page.getByText("已授权 1 项", {exact: true}).waitFor();
-  assert.equal(await page.getByLabel(agent.wire + " 模型", {exact: true}).inputValue(), agent.model + "_" + targetId);
-}
-
-/** 写入两个伪凭据、配置和固定价格，三者仅在此目录有效。 */
-async function seed(proxy, provider) {
-  await mkdir(join(data, "config"), {recursive: true});
-  await writeFile(
-    join(data, "config", "development-credentials.json"),
-    JSON.stringify({
-      version: 1,
-      credentials: agents.map(({id, name}) => ({
-        id: "fixture-" + id,
-        account: "fixture-" + id,
-        label: name + "专用密钥",
-        store: process.platform === "win32" ? "windows-credential-manager" : "macos-keychain",
-        kind: "api_key",
-        targetId,
-        agentScope: ["gateway:" + id],
-        fingerprintSuffix: "****",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      })),
-    }),
-    {mode: 0o600},
-  );
+/** 预置可复用的普通凭据，两个真实倍率用于验证模型相同、默认密钥不同的账本口径。 */
+async function seed(proxy,provider){
+  await mkdir(join(data,"config"),{recursive:true});
+  const credentials=["primary","second","vendor-b","vendor-c"].map((id,i)=>({
+    id:"fixture-"+id,account:"fixture-"+id,label:"已有密钥 "+id,kind:"api_key",targetId:providers[Math.max(0,i-1)].id,
+    store:process.platform==="win32"?"windows-credential-manager":"macos-keychain",agentScope:["codex"],
+    rateMultiplier:i===1?2:1,fingerprintSuffix:"****",createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),
+  }));
+  await writeFile(join(data,"config","development-credentials.json"),JSON.stringify({version:1,credentials}),{mode:0o600});
   await writeFile(
     helper,
     `const [op,key]=process.argv.slice(2);
@@ -233,21 +234,12 @@ else process.exit(1);`,
       revision: 1,
       agentConnections: {},
       localProxyBaseUrl: proxy,
-      targets: [
-        {
-          id: targetId,
-          name: "演练供应商",
-          enabled: true,
-          openaiUrl: provider,
-          supportedModels: agents.map((item) => item.model),
-          supportedModelWireApis: Object.fromEntries(agents.map((item) => [item.model, [item.wire]])),
-          pricing: {
-            modelVendors: Object.fromEntries(
-              agents.map((item) => [item.model, {vendor: "demo", priceEntryId: "price-" + item.id}]),
-            ),
-          },
-        },
-      ],
+      targets:providers.map((entry,index)=>({
+        ...entry,enabled:true,openaiUrl:provider+(index?"/provider/"+index:""),
+        supportedModels:agents.map(item=>item.model),
+        supportedModelWireApis:Object.fromEntries(agents.map(item=>[item.model,[item.wire]])),
+        pricing:{modelVendors:Object.fromEntries(agents.map(item=>[item.model,{vendor:"demo",priceEntryId:"price-"+item.id}]))},
+      })),
     }),
   );
 }
@@ -299,18 +291,21 @@ try {
       : route.abort(),
   );
   await page.goto(web + "/proxy-management?target=" + targetId);
-  await page.getByRole("tab", {name: "密钥与模型"}).click();
-  assert.equal(await page.getByLabel("模型发现密钥").locator("option").count(), 1);
-  await page.getByRole("tab", {name: "自研 Agent"}).click();
-  const tokens = [];
-  for (const [index, agent] of agents.entries()) {
-    const token = await register(agent, index);
+  await mkdir(join(root,"test-results"),{recursive:true});
+  const tokens=[];
+  for(const [index,agent] of agents.entries()){
+    const token=await register(agent,index);
     tokens.push(token);
-    assert.deepEqual(await models(proxy, agent, token), []);
-    await authorize(agent);
-    await until("热加载授权", async () => (await models(proxy, agent, token))[0] === agent.model + "_" + targetId);
-    assert.equal(await ask(proxy, agent, token), 200);
+    const list=await models(proxy,agent,token);
+    assert.equal(list.length,index?1:3);
+    assert.ok(list.includes(agent.model+"_"+targetId));
+    assert.equal(await ask(proxy,agent,token),200);
   }
+  const card=page.getByRole("region",{name:agents[0].name,exact:true});
+  await card.getByRole("combobox",{name:"默认密钥"}).selectOption("fixture-second");
+  await until("卡片独立换钥",async()=> (await (await fetch(web+"/api/proxy-config")).json()).targets[0].development.defaultCredentials.testagent==="fixture-second");
+  await page.getByText("演练供应商 · "+targetId,{exact:true}).count();
+  await page.locator('[role="tabpanel"]').screenshot({path:join(root,"test-results","agent-settings.png")});
   assert.equal(await ask(proxy, agents[0], tokens[1]), 401);
   assert.ok((await ask(proxy, agents[0], tokens[0], "other", agents[1].model)) >= 400);
   assert.equal(await ask(proxy, agents[0], tokens[0], "two"), 200);
@@ -329,13 +324,28 @@ try {
   assert.equal(rows.filter((item) => item.agent_name === agents[0].id).length, 2);
   for (const row of rows) {
     assert.equal(row.total_tokens, 120);
-    assert.equal(row.actual_cost_nano, 140000);
+    assert.equal(row.actual_cost_nano, hits[rows.length-rows.indexOf(row)-1]==="second"?280000:140000);
   }
-  await page.getByRole("button", {name: "刷新状态"}).click();
-  await page.getByText(/此目标最近会话/).waitFor();
-  await mkdir(join(root, "test-results"), {recursive: true});
-  await page.screenshot({path: join(root, "test-results", "gateway-agents.png")});
-  await page.locator('[role="tabpanel"]').screenshot({path: join(root, "test-results", "agent-settings.png")});
+  assert.deepEqual(hits,["primary","second","second"]);
+  // 仅重建这三个合成请求所在的 UTC 小时，不依赖定时聚合节拍。
+  const now=new Date();
+  const rebuilt=await fetch(web+"/api/analytics/rebuild",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({start:new Date(now.getTime()-60_000).toISOString(),end:now.toISOString()})});
+  assert.ok(rebuilt.ok);
+  await page.goto(web+"/dashboard");
+  await page.getByTitle("查看 课堂助手 观测概览").click();
+  await page.getByText("关联供应商",{exact:true}).waitFor();
+  await page.getByText(/最近活动/).waitFor();
+  const metrics=page.getByRole("dialog");
+  assert.equal(await metrics.evaluate(el=>getComputedStyle(el.parentElement).position),"fixed");
+  await metrics.getByText("240",{exact:true}).waitFor();
+  await metrics.getByText("￥0.000420",{exact:true}).waitFor();
+  await page.screenshot({path:join(root,"test-results","agent-dashboard.png")});
+  await button("关闭").first().click();
+  await button("接入更多 Agent").click();
+  await page.getByRole("dialog",{name:"接入 Agent",exact:true}).waitFor();
+  await page.getByRole("dialog").getByRole("button",{name:/研究助手/}).click();
+  await page.getByRole("dialog").getByRole("button",{name:"接入配置",exact:true}).click();
+  await page.getByRole("dialog").getByText(/此目标最近会话/).waitFor();
   await page.getByRole("link", {name: "查看 Token 价格"}).click();
   await page.locator('.st-l3[title="research-agent"]').first().waitFor();
   assert.equal(await page.locator('.st-l3[title="testagent"]').count(), 0);
@@ -344,40 +354,42 @@ try {
   await page.screenshot({path: join(root, "test-results", "gateway-token-pricing.png")});
   console.log("价格页隔离与会话外部编号通过");
   await page.goto(web + "/proxy-management?target=" + targetId);
-  await page.getByRole("tab", {name: "自研 Agent"}).click();
-  await page.getByRole("combobox", {name: "当前 Agent", exact: true}).selectOption(agents[1].id);
-  await page.getByRole("button", {name: "轮换令牌"}).click();
-  await page.getByRole("button", {name: "确认轮换"}).click();
-  const rotated = await page.getByLabel("本地访问令牌", {exact: true}).inputValue();
-  await until("旧令牌失效", async () => (await models(proxy, agents[1], tokens[1])) === 401);
-  tokens[1] = rotated;
-  await page.getByRole("button", {name: "我已保存，隐藏令牌"}).click();
-  await page.getByRole("button", {name: "停用 Agent"}).click();
-  await page.getByRole("button", {name: "确认停用"}).click();
-  await until("停用后新令牌也失效", async () => (await models(proxy, agents[1], rotated)) === 401);
-  await page.getByRole("button", {name: "启用 Agent"}).click();
-  await page.getByRole("button", {name: "确认启用"}).click();
-  await until("启用后权限复原", async () => (await models(proxy, agents[1], rotated)).length === 1);
-  console.log("浏览器轮换、暂停、恢复通过");
-  await page.getByRole("link", {name: "查看会话追踪"}).click();
-  await page.getByText("演练 research-agent one", {exact: false}).first().waitFor();
-  await page.goto(web + "/proxy-management?target=" + targetId);
-  await page.getByRole("tab", {name: "自研 Agent"}).click();
-  await page.getByRole("combobox", {name: "当前 Agent", exact: true}).selectOption(agents[1].id);
-  await page.getByRole("button", {name: "撤销此供应商授权"}).click();
-  await page.getByRole("button", {name: "确认撤销", exact: true}).click();
+  await page.getByTitle("管理 研究助手").click();
+  const dialog=page.getByRole("dialog");
+  await dialog.getByRole("button",{name:"接入配置",exact:true}).click();
+  await button("轮换 Key").click();
+  await button("确认轮换").click();
+  const rotated=await page.getByLabel("DeepAA API Key",{exact:true}).inputValue();
+  await until("旧令牌失效",async()=>await models(proxy,agents[1],tokens[1])===401);
+  tokens[1]=rotated;
+  await button("我已保存，隐藏 Key").click();
+  await dialog.getByRole("button",{name:"基础信息",exact:true}).click();
+  await button("停用 Agent").click();
+  await button("确认停用").click();
+  await until("停用",async()=>await models(proxy,agents[1],rotated)===401);
+  await button("启用 Agent").click();
+  await button("确认启用").click();
+  await until("启用",async()=> (await models(proxy,agents[1],rotated)).length===1);
+  await button("供应商与模型").click();
+  await button("解除关联").click();
+  await button("确认解除").click();
   await until("热撤销", async () => (await models(proxy, agents[1], tokens[1])).length === 0);
   assert.ok((await ask(proxy, agents[1], tokens[1])) >= 400);
   assert.equal(hits.length, 3);
-  assert.equal((await models(proxy, agents[0], tokens[0])).length, 1);
+  assert.equal((await models(proxy, agents[0], tokens[0])).length, 3);
   const config = await (await fetch(web + "/api/proxy-config")).json();
-  assert.deepEqual(config.agentConnections, {});
+  assert.deepEqual(config.agentConnections.testagent.boundTargetIds,providers.map(item=>item.id));
+  assert.equal(config.agentConnections.testagent.defaultTargetId,targetId);
+  assert.equal(config.agentConnections.testagent.cliSyncEnabled,false);
+  assert.ok(config.gatewayAgents[0].icon?.startsWith("data:image/png;base64,"));
+  assert.equal(config.agentConnections["research-agent"],undefined);
   for (const token of tokens) assert.ok(!JSON.stringify(config).includes(token));
   assert.deepEqual(issues, []);
   console.log(
-    "通过：双身份自助接入、授权隔离、3 次调用 / 360 Token / 420000 纳元、2 会话 3 轮、页面下钻、撤销及 CLI 零同步。",
+    "通过：双身份自助接入、授权隔离、3 次调用 / 360 Token / 700000 纳元、2 会话 3 轮、页面下钻、撤销及 CLI 零同步。",
   );
 } catch (error) {
+  if(page)console.error("界面", (await page.locator("body").innerText().catch(()=>"")).slice(-690).replace(/daa_gw_[a-f0-9]+/g,"[redacted]"));
   if (page)
     console.error(
       "控件",

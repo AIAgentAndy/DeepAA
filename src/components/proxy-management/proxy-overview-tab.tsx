@@ -125,7 +125,7 @@ interface ChecklistItem {
 function buildChecklist(config: ProxyConfig, target: ProxyTarget, targetCredentials: CredentialItem[]): ChecklistItem[] {
   // 「接入 Agent」= 任一有效接入的 Agent（默认代理供应商已选择且存在）把当前供应商接入：
   // 协议、模型适用、密钥适用齐全即视为已接入（不要求当前供应商被设为默认）。
-  const agentConnected = AGENT_CATALOG.some(entry => {
+  const agentConnected = config.gatewayAgents?.some(agent=>agent.enabled&&agent.grants.some(grant=>grant.targetId===target.id)) || AGENT_CATALOG.some(entry => {
     const connection = config.agentConnections[entry.id];
     if (!connection?.defaultTargetId || !config.targets.some(item => item.id === connection.defaultTargetId)) return false;
     return targetSupportsAgent(target, entry.id, targetCredentials, {requireEnabled: false});

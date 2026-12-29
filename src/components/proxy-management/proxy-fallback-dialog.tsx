@@ -1,7 +1,7 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import {ArrowDown, ArrowUp, ArrowRightLeft, Info, X} from "lucide-react";
 import {MAX_TARGET_MODEL_FALLBACKS, collectFallbackCandidateOptions, servableAgentsForModel} from "@/lib/proxy-management-domain";
-import {agentLabel} from "./agent-catalog";
+import {agentDirectory} from "@/lib/agent-directory";
 import type {AgentId, ProxyConfig, ProxyTarget} from "@/types";
 import styles from "./proxy-management.module.css";
 
@@ -29,7 +29,8 @@ export function ProxyFallbackDialog({target, config, modelId, busy, onSave, onCl
   const [saving, setSaving] = useState(false);
   const dialogRef = useRef<HTMLElement>(null);
   // 主模型没有任何可服务 Agent（绑定/凭据/协议错位）时候选为空，需明确提示原因。
-  const primaryServableAgents = useMemo(() => servableAgentsForModel(target, modelId), [target, modelId]);
+  const primaryServableAgents = useMemo(() => servableAgentsForModel(target, modelId, config.gatewayAgents?.filter(item => item.enabled)), [target, modelId, config.gatewayAgents]);
+  const agentNames = useMemo(() => new Map(agentDirectory(config).map(item => [item.id, item.label])), [config]);
 
   // 供应商路由 ID → 显示名（候选卡片、已选列表、搜索共用）。
   const targetNames = useMemo(
@@ -37,8 +38,8 @@ export function ProxyFallbackDialog({target, config, modelId, busy, onSave, onCl
     [config.targets],
   );
   const candidates = useMemo(
-    () => collectFallbackCandidateOptions(target, config.targets, modelId),
-    [target, config.targets, modelId],
+    () => collectFallbackCandidateOptions(target, config.targets, modelId, config.gatewayAgents),
+    [target, config.targets, modelId, config.gatewayAgents],
   );
 
   // Escape 关闭 + Tab 焦点圈（与供应商管理其它弹层保持同一交互惯例）。
@@ -185,7 +186,7 @@ export function ProxyFallbackDialog({target, config, modelId, busy, onSave, onCl
                               <span className={styles.fallbackCardTarget}>{candidate.targetName}</span>
                             </span>
                             {candidate.agents.length > 0
-                              ? <span className={styles.fallbackCardAgents}>{candidate.agents.map(agentLabel).join("、")}</span>
+                              ? <span className={styles.fallbackCardAgents}>{candidate.agents.map(id => agentNames.get(id) ?? id).join("、")}</span>
                               : null}
                           </button>
                         ))}

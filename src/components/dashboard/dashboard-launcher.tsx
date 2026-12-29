@@ -9,6 +9,9 @@ import {AGENT_LOGO_EXT} from "@/components/proxy-management/agent-entry-badges";
 import {TargetHealthBadge} from "@/components/proxy-management/target-health-badge";
 import type {ProxySyncStatus} from "@/components/proxy-management/proxy-management-types";
 import type {AgentId, ProxyConfig, ProxyTarget} from "@/types";
+import {AgentIdentityIcon} from "@/components/agent-identity-icon";
+import {AgentOverview} from "./agent-overview";
+import {connectedDirectory} from "@/lib/agent-directory";
 import {AGENT_REGISTRY} from "@/lib/agent-registry";
 import type {DevelopmentCli} from "@/lib/development-launch/types";
 import {formatRelativeLocalTime} from "@/lib/local-time";
@@ -143,7 +146,9 @@ function quotaBarClass(percent: number | null): string {
  * 套餐/订阅卡提供用量窗口切换（默认 5 小时），切换时按新鲜度阈值回源刷新；
  * 按量卡展示余额与同步节奏。点击供应商卡进入管理页对应「基础信息」。
  */
+/** 顶部同时展示已接入的两类身份；只有内置客户端进入启动预热和执行流程。 */
 export function DashboardLauncher() {
+  const [overview,setOverview]=useState<string>();
   const router = useRouter();
   const [config, setConfig] = useState<ProxyConfig | null>(null);
   const [statuses, setStatuses] = useState<Record<string, ProxySyncStatus>>({});
@@ -365,15 +370,15 @@ export function DashboardLauncher() {
   }, [config, agents]);
 
   // 一个供应商都没配置时不隐藏整块：展示「新建供应商」大按钮空态，深链接直达新建步骤。
-  // 有供应商但全部停用且无已接入 Agent 时维持原状（整块隐藏，不打扰汇总主视图）。
+  // 即使所有预设都已接入，仍保留新增自定义身份的入口。
   const hasNoProviders = (config?.targets?.length ?? 0) === 0;
   if (!config) return null;
-  if (!hasNoProviders && agents.length === 0 && targets.length === 0) return null;
+  const custom=connectedDirectory(config).filter(item=>item.kind==="custom");
+  const selected=custom.find(item=>item.id===overview);
 
   return (
     <section className={styles.launcherStack} aria-label="Agent 启动与供应商状态">
       <div className={styles.heroPanel}>
-        {agents.length > 0 ? (
           <div className={styles.launcherRowBlock}>
             <AdaptiveRail label="已接入的 Agent">
               {agents.map(agent => (
@@ -391,19 +396,21 @@ export function DashboardLauncher() {
                   <span className={styles.launchBadgeAction}>启动</span>
                 </button>
               ))}
-              {agents.length < AGENT_REGISTRY.length ? (
+              {custom.map(entry=><button key={entry.id} type="button" className={styles.launchBadge} onClick={()=>setOverview(entry.id)} title={"查看 "+entry.label+" 观测概览"}>
+                <AgentIdentityIcon entry={entry}/>
+                <span className={styles.launchBadgeName}>{entry.label}</span>
+                <span className={styles.launchBadgeAction}>观测</span>
+              </button>)}
                 <button
                   type="button"
                   className={styles.launchGhostBadge}
-                  onClick={() => router.push("/proxy-management")}
+                  onClick={() => router.push("/proxy-management?connect=1")}
                   title="到供应商管理页接入更多 Agent"
                 >
                   <Plus size={14} aria-hidden="true" /> 接入更多 Agent
                 </button>
-              ) : null}
             </AdaptiveRail>
           </div>
-        ) : null}
         {hasNoProviders ? (
           <div className={styles.launcherEmpty}>
             <span className={styles.launcherEmptyIcon} aria-hidden="true"><Plus size={22} /></span>
@@ -441,6 +448,7 @@ export function DashboardLauncher() {
           </div>
         ) : null}
       </div>
+        {selected?<AgentOverview config={config} entry={selected} onClose={()=>setOverview(undefined)}/>:null}
       {launch ? (
         <DevelopmentLaunchDialog
           target={launch.target}

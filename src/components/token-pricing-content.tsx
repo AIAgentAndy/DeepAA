@@ -1,5 +1,6 @@
 "use client";
 
+import {ObservedAgent,useObservedAgents} from "@/components/observed-agent";
 import { RefreshCcw, RotateCcw } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Fragment, type ReactNode } from "react";
@@ -116,11 +117,13 @@ interface PricingOptions {
   vendors: TokenPricingOption[];
 }
 
+/** 按公共业务路径恢复费用筛选。动态身份与内置身份共用账本查询与有界分页。 */
 export function TokenPricingContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const searchKey = searchParams.toString();
   // 全站统一时区（右上角选择器）：组件订阅全局值并同步到过滤器（纯函数保持无 Hook）。
+  const directoryLabels=useObservedAgents();
   const globalTz = useGlobalTimeZone();
   const [filters, setFilters] = useState<TokenPricingFilters>(() => ({
     ...filtersFromSearchParams(new URLSearchParams(searchKey), globalTz.value),
@@ -421,7 +424,7 @@ export function TokenPricingContent() {
       />
       <div className="token-filter-panel">
         <SearchableMultiSelectField label="供应商" value={filters.target} options={facets?.targets || []} onChange={value => updateFilter("target", value)} />
-        <SearchableSelectField label="Agent" value={filters.agent} options={facets?.agents || []} onChange={value => updateFilter("agent", value)} />
+        <SearchableSelectField label="Agent" value={filters.agent} options={(facets?.agents || []).map(item=>directoryLabels.has(item.value)?{...item,label:directoryLabels.get(item.value)!.label+" · "+item.value}:item)} onChange={value => updateFilter("agent", value)} />
         <SearchableSelectField label="Session" value={filters.session} options={facets?.sessions || []} onChange={value => updateFilter("session", value)} />
         <SearchableSelectField
           label="Thread"
@@ -589,7 +592,7 @@ export function TokenPricingContent() {
                   ) : <span title="辅助/对账行无 Step">-</span>}
                 </span>
                 <span className="st-l2" title={item.targetId}>{item.targetId}</span>
-                <span className="st-l3" title={item.agentName}>{item.agentName}</span>
+                <span className="st-l3" title={item.agentName}><ObservedAgent id={item.agentName} fallback={item.agentName}/></span>
                 <span title={billingChannelLabel(item.billingChannel)}>{billingChannelLabel(item.billingChannel)}</span>
                 <span className="token-id-cell">
                   <span className="token-id-deepaa" title="DeepAA系统生成">{item.sessionId || "-"}</span>

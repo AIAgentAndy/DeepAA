@@ -1,5 +1,6 @@
 "use client";
 
+import {ObservedAgent,useObservedAgents} from "@/components/observed-agent";
 import { AlertTriangle, ChevronRight, Download, ExternalLink, ImageIcon, Maximize2, Minimize2, RefreshCw, RotateCcw, SearchX, X } from "lucide-react";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -224,6 +225,7 @@ function SelectFilter({ label, value, options, onChange, showLocalTime = false, 
   );
 }
 
+/** 按已选会话路径展示交互内容。身份名称仅供显示，筛选、导出与深链接仍使用稳定 ID。 */
 export function ConversationExportViewer({
   mode,
   initialQuery,
@@ -240,6 +242,7 @@ export function ConversationExportViewer({
   const tzOffset = globalTz.offsetMinutes;
   const initial = useMemo(() => parseQuery(initialQuery), [initialQuery]);
   const [targetSel, setTargetSel] = useState<Set<string>>(() => new Set(initial.target));
+  const directoryLabels=useObservedAgents();
   const [agentSel, setAgentSel] = useState<Set<string>>(() => new Set(initial.agent));
   const [session, setSession] = useState(initial.session);
   const [thread, setThread] = useState(initial.thread);
@@ -255,7 +258,6 @@ export function ConversationExportViewer({
   const [pageMaxBytes, setPageMaxBytes] = useState(initial.pageMaxBytes ?? DEFAULT_PAGE_MAX_BYTES);
   const [selected, setSelected] = useState<Set<ConversationCategory>>(new Set(initial.categories ?? []));
   const [data, setData] = useState<ExportContentPageResult | undefined>();
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [pageError, setPageError] = useState("");
   const [oversizedExchange, setOversizedExchange] = useState<OversizedExchangeState>();
@@ -297,8 +299,8 @@ export function ConversationExportViewer({
   const inputNone = side === "response" || bothNone;
   const outputNone = side === "request" || bothNone;
   const embedded = mode === "embedded";
-  // 刷新/重置按钮的忙碌态：内嵌视图看整页 loading，列表模式看列表加载。
-  const busy = embedded ? loading : listLoading;
+  // 内嵌页和独立页共享列表状态，均不启动整页正文流。
+  const busy = listLoading;
   const localHasExplicitRange = !!(session || thread || turn || step);
   const options = filterData || { targets: [], agents: [], sessions: [], threads: [], turns: [], steps: [] };
   const filteredTurnOptions = useMemo(() =>
@@ -387,9 +389,6 @@ export function ConversationExportViewer({
     includeInherited: initial.includeInherited,
   }), [initial, mode]);
   const requestQuery = embedded ? localRequestQuery : urlRequestQuery;
-  // 2026-09-20 用户确认移除「显示继承上下文」checkbox：列表恒为只看新增，单条展开由
-  // 「本步新增 / 完整上下文」按钮控制；此处仅保留旧深链兼容（内嵌整页读取的透传值）。
-  const requestIncludeInherited = initial.includeInherited;
   /**
    * 列表模式（fullPage）天然支持全局浏览：行摘要零 raw，服务端只要求
    * summaryOnly 模式即可无范围查询；内嵌模式仍要求显式范围（避免误触发大读取）。
@@ -404,13 +403,6 @@ export function ConversationExportViewer({
     return params.toString();
   }, [requestQuery]);
   const activeOversizedExchange = oversizedExchange;
-  const contentRequestQuery = useMemo(() => {
-    if (!activeOversizedExchange?.confirmed) return requestQuery;
-    const params = new URLSearchParams(requestQuery);
-    params.set("confirmedOversizedExchangeId", activeOversizedExchange.exchangeId);
-    return params.toString();
-  }, [activeOversizedExchange, requestQuery]);
-
   /** 列表行分页查询：summaryOnly + 不解析排重基线 + 不下发继承正文。 */
   const buildListQuery = useCallback((cursor: string | undefined, withCount: boolean) => {
     const params = new URLSearchParams(baseQuery);
@@ -461,7 +453,7 @@ export function ConversationExportViewer({
   }, []);
 
   /** 按需加载单个 Exchange 的正文（本步新增 / 完整上下文两种视图；收起即释放）。 */
-  const loadStep = useCallback(async (exchangeId: string, view: "new" | "full") => {
+  const loadStep = useCallback(async (exchangeId: string, view: "new" | "full", confirmedId?: string) => {
     // 单开语义：加载新的一条前先中止上一条的请求，避免并发堆积大正文。
     stepControllerRef.current?.abort();
     const controller = new AbortController();
@@ -469,7 +461,7 @@ export function ConversationExportViewer({
     setExpansion({exchangeId, mode: view, loading: true, error: ""});
     try {
       const response = await fetch(
-        `/api/export/content?${buildExchangeQueryWithConfirmation(exchangeId, view)}`,
+        `/api/export/content?${confirmedId === exchangeId ? buildExchangeQuery(exchangeId, view, true) : buildExchangeQueryWithConfirmation(exchangeId, view)}`,
         {cache: "no-store", signal: controller.signal},
       );
       if (!response.ok) throw await readExportContentError(response);
@@ -509,7 +501,7 @@ export function ConversationExportViewer({
       // 仅当当前请求仍是本次发起的 controller 时才清理，避免误删后继请求。
       if (stepControllerRef.current === controller) stepControllerRef.current = undefined;
     }
-  }, [buildExchangeQueryWithConfirmation]);
+  }, [buildExchangeQuery, buildExchangeQueryWithConfirmation]);
 
   /**
    * 展开/收起某一步（本步新增 / 完整上下文）。
@@ -523,80 +515,28 @@ export function ConversationExportViewer({
     void loadStep(row.exchangeId, view);
   }, [expansion, loadStep, clearExpansion]);
 
-  useEffect(() => {
-    // 2026-09-21 用户确认：fullPage 与 embedded（会话追踪「交互内容」页签）统一走
-    // 「列表行 + 按需展开」链路，整页读取不再有任何调用方（含 embedded）——
-    // 它此前会抢占 raw 流并发租约，导致列表/展开请求被 429。
-    return;
-    contentRequestRef.current?.abort();
-    const controller = new AbortController();
-    contentRequestRef.current = controller;
-    const generation = requestGenerationRef.current + 1;
-    requestGenerationRef.current = generation;
-    const replacingRange = loadedBaseQueryRef.current !== baseQuery;
-    setData(undefined);
-    setError("");
-    setPageError("");
-    if (replacingRange) resetFullExportConfirmation();
-    if (!requestHasExplicitRange) {
-      setLoading(false);
-      return () => controller.abort();
-    }
-    setLoading(true);
-    void (async () => {
-      try {
-        const response = await fetch(`/api/export/content?${contentRequestQuery}`, {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        if (!response.ok) throw await readExportContentError(response);
-        const payload = await streamExportContentPage(response, {
-          includeInherited: requestIncludeInherited,
-          signal: controller.signal,
-        });
-        if (requestGenerationRef.current !== generation || controller.signal.aborted) return;
-        setData(payload);
-        loadedBaseQueryRef.current = baseQuery;
-        setLoading(false);
-      } catch (errorValue) {
-        if (controller.signal.aborted || requestGenerationRef.current !== generation) return;
-        if (
-          errorValue instanceof ExportContentRequestError
-          && errorValue.code === "oversized_visible_exchange"
-          && errorValue.exchangeId
-          && errorValue.requiredBytes !== undefined
-        ) {
-          setOversizedExchange({
-            requestQuery,
-            exchangeId: errorValue.exchangeId,
-            requiredBytes: errorValue.requiredBytes,
-            confirmed: activeOversizedExchange?.confirmed ?? false,
-          });
-          setLoading(false);
-          return;
-        }
-        setOversizedExchange(undefined);
-        const message = errorValue instanceof Error ? errorValue.message : "交互内容加载失败";
-        if (loadedBaseQueryRef.current === baseQuery) setPageError(message);
-        else setError(message);
-        setLoading(false);
-      }
-    })();
-    return () => controller.abort();
-  }, [baseQuery, contentRequestQuery, requestQuery, retryNonce, requestHasExplicitRange, requestIncludeInherited]);
-
   // ── 无限加载列表：首屏/筛选变化重新拉第一页 ────────────────────────────────
   // 2026-09-21：embedded（会话追踪「交互内容」页签）与 fullPage 统一走这条
   // 「列表行 + 按需展开」链路，embedded 不再有独立的整页读取数据源。
   useEffect(() => {
     const controller = new AbortController();
+    contentRequestRef.current = controller;
+    requestGenerationRef.current += 1;
+    // 导出预检、正文放宽确认只对当时的 Agent 和查询范围有效，不能带入下一次筛选。
+    const replacingRange = loadedBaseQueryRef.current !== baseQuery;
+    loadedBaseQueryRef.current = baseQuery;
+    if (replacingRange) resetFullExportConfirmation();
+    if (replacingRange) {
+      setConfirmedOversizedId(undefined);
+      setOversizedExchange(undefined);
+    }
     setRows([]);
     setListCursor(undefined);
     setListHasMore(false);
     setListError("");
     setListPage(undefined);
     clearExpansion();
-    if (!baseQuery) {
+    if (!baseQuery || !requestHasExplicitRange) {
       setListLoading(false);
       return () => controller.abort();
     }
@@ -622,25 +562,29 @@ export function ConversationExportViewer({
       }
     })();
     return () => controller.abort();
-  }, [baseQuery, buildListQuery, clearExpansion, embedded, retryNonce]);
+  }, [baseQuery, buildListQuery, clearExpansion, requestHasExplicitRange, retryNonce]);
 
+  /** 翻页沿用本轮筛选的取消信号，切换 Agent 后不能把旧请求的记录追加到新列表。 */
   const loadMoreRows = useCallback(async () => {
-    if (embedded || listLoading || !listCursor || !listHasMore) return;
+    const signal = contentRequestRef.current?.signal;
+    const generation = requestGenerationRef.current;
+    if (embedded || listLoading || !listCursor || !listHasMore || !signal || signal.aborted) return;
     setListLoading(true);
     setListError("");
     try {
       const response = await fetch(`/api/export/content?${buildListQuery(listCursor, false)}`, {
-        cache: "no-store",
+        cache: "no-store", signal,
       });
       if (!response.ok) throw await readExportContentError(response);
-      const payload = await streamExportListPage(response);
+      const payload = await streamExportListPage(response, {signal});
+      if (signal.aborted || requestGenerationRef.current !== generation) return;
       setRows(previous => [...previous, ...payload.rows]);
       setListCursor(payload.page.nextCursor);
       setListHasMore(payload.page.hasMore);
     } catch (errorValue) {
-      setListError(errorValue instanceof Error ? errorValue.message : "加载更早内容失败");
+      if (!signal.aborted) setListError(errorValue instanceof Error ? errorValue.message : "加载更早内容失败");
     } finally {
-      setListLoading(false);
+      if (!signal.aborted) setListLoading(false);
     }
   }, [buildListQuery, embedded, listCursor, listHasMore, listLoading]);
 
@@ -857,17 +801,13 @@ export function ConversationExportViewer({
     );
   }
 
+  /** 用户确认只对当前步骤生效，直接传给本次请求，避免 React 状态提交前读到旧值。 */
   function confirmOversizedExchange(): void {
     if (!activeOversizedExchange || activeOversizedExchange.requiredBytes > MAX_CONFIRMED_EXCHANGE_BYTES) return;
-    if (embedded) {
-      setLoading(true);
-      setOversizedExchange({ ...activeOversizedExchange, confirmed: true });
-      return;
-    }
     // 列表模式：只放宽这一条（confirmedOversizedId），按触发时的视图重新加载该条。
     setConfirmedOversizedId(activeOversizedExchange.exchangeId);
     setOversizedExchange(undefined);
-    void loadStep(activeOversizedExchange.exchangeId, activeOversizedExchange.view ?? "new");
+    void loadStep(activeOversizedExchange.exchangeId, activeOversizedExchange.view ?? "new", activeOversizedExchange.exchangeId);
   }
 
   function retryCurrentPage() {
@@ -1109,7 +1049,7 @@ export function ConversationExportViewer({
           <MultiSelectDropdown
             fieldLabel="Agent"
             label="Agent"
-            options={options.agents}
+            options={options.agents.map(item=>directoryLabels.has(item.value)?{...item,label:directoryLabels.get(item.value)!.label+" · "+item.value}:item)}
             selected={agentSel}
             onToggle={value => updateAgent(toggleStringSet(agentSel, value))}
             onSet={values => updateAgent(new Set(values))}
@@ -1362,7 +1302,7 @@ export function ConversationExportViewer({
                           <span className="exp-list-index">#{index + 1}</span>
                           <span className="exp-list-time">{formatLocalDateTime(row.capturedAt)}</span>
                           <span className="exp-list-agent">
-                            <span className="exp-agent-badge"><b>{agentDisplayName(row.agentName)}</b></span>
+                            <span className="exp-agent-badge"><b><ObservedAgent id={row.agentName} fallback={agentDisplayName(row.agentName)}/></b></span>
                             <span className="exp-list-target">{row.targetName}</span>
                           </span>
                           {row.model ? <span className="exp-list-model" title={row.model}>{row.model}</span> : null}

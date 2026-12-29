@@ -1,4 +1,4 @@
-import {gatewayOwner, GATEWAY_SCOPE_PREFIX} from "@/proxy/gateway-agents";
+import {CUSTOM_SCOPE_PREFIX,isGatewayClientId,gatewayOwner, GATEWAY_SCOPE_PREFIX} from "@/proxy/gateway-agents";
 import { randomUUID } from "crypto";
 import { chmod, mkdir, readFile, rename, stat, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
@@ -48,7 +48,11 @@ export function credentialScope(scope: unknown): string[] {
     if (!owner) throw new Error("GATEWAY_INVALID");
     return [GATEWAY_SCOPE_PREFIX + owner];
   }
-  return normalizeAgentScope(scope);
+  const cli=normalizeAgentScope(scope);
+  if(!Array.isArray(scope))return cli;
+  const shared=scope.filter((value):value is string=>typeof value==="string" && value.startsWith(CUSTOM_SCOPE_PREFIX));
+  if(shared.some(value=>!isGatewayClientId(value.slice(CUSTOM_SCOPE_PREFIX.length))))throw new Error("GATEWAY_INVALID");
+  return [...new Set([...cli,...shared])];
 }
 
 /** 只保存专用归属及脱敏元数据；上游密钥由服务交给系统凭据库。 */
@@ -161,6 +165,25 @@ export class CredentialMetadataRepository {
     return (await this.read()).credentials.find(item => item.id === id);
   }
 
+  /** 同批仅替换已确认的适用集合；按旧快照复核并发，保留同步引擎修改的标签与倍率。 */
+  async replaceScopes(before:DevelopmentCredentialMetadata[],after:DevelopmentCredentialMetadata[]):Promise<void>{
+    const file=await this.read();
+    let changed=false;
+    for(const [index,key] of after.entries()){
+      const old=before[index];
+      if(!old||key.id!==old.id)throw new Error("INVALID_CREDENTIAL_METADATA");
+      const current=file.credentials.filter(item=>item.id===key.id);
+      if(current.length!==1 || current[0]!.targetId!==key.targetId || current[0]!.kind!==key.kind
+        ||JSON.stringify(current[0]!.agentScope)!==JSON.stringify(old.agentScope))throw new Error("CONFIG_REVISION_CONFLICT");
+      if(JSON.stringify(old.agentScope)===JSON.stringify(key.agentScope))continue;
+      // CAS 回滚比较的是实际落盘的规范顺序（内置身份在前），保留相同的后置快照。
+      key.agentScope=credentialScope(key.agentScope);
+      current[0]!.agentScope=key.agentScope;
+      changed=true;
+    }
+    if(changed)await this.write(file);
+  }
+
   async upsert(metadata: DevelopmentCredentialMetadata): Promise<void> {
     const file = await this.read();
     const index = file.credentials.findIndex(item => item.id === metadata.id);
@@ -238,11 +261,14 @@ export class CredentialMetadataRepository {
     }
   }
 
+  /** 使用临时文件替换凭据元数据。保存前核对作用域，文件不包含上游密钥正文。 */
   private async write(file: MetadataFile): Promise<void> {
     const directory = dirname(this.filePath);
     await mkdir(directory, { recursive: true });
     const tempPath = join(directory, `.${basename(this.filePath)}.${process.pid}.${randomUUID()}.tmp`);
-    await writeFile(tempPath, `${JSON.stringify(file, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+    const payload=`${JSON.stringify(file,null,2)}\n`;
+    if(Buffer.byteLength(payload)>MAX_METADATA_BYTES)throw new Error("CREDENTIAL_METADATA_TOO_LARGE");
+    await writeFile(tempPath, payload, { encoding: "utf-8", mode: 0o600 });
     await chmod(tempPath, 0o600).catch(() => undefined);
     await rename(tempPath, this.filePath);
     await chmod(this.filePath, 0o600).catch(() => undefined);

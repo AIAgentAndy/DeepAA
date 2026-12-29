@@ -180,7 +180,7 @@ export function applyProviderCatalogSelection(
     ...target.supportedModels.filter(modelId => !removedModelIds.includes(modelId)),
   ])];
   const nextMappings: NonNullable<NonNullable<ProxyTarget["pricing"]>["modelVendors"]> = {};
-  const nextScopes: Record<string, AgentId[]> = {};
+  const nextScopes: NonNullable<ProxyTarget['supportedModelScopes']> = {};
   const nextWireApis: Record<string, readonly WireApi[]> = {};
   for (const modelId of orderedModels) {
     const catalogModel = modelById.get(modelId);

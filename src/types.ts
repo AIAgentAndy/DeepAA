@@ -258,11 +258,11 @@ export interface ProxyTargetDevelopmentSettings {
    * Agent 级默认凭据引用。这里只保存系统凭据 ID，不包含真实密钥；
    * 显式值必须归属当前供应商且允许对应 Agent 使用。
    */
-  defaultCredentials?: Partial<Record<AgentId, string>>;
+  defaultCredentials?: Partial<Record<string, string>>;
   /**
    * Agent 级默认模型。显式值必须命中 supportedModels，且模型适用允许对应 Agent 使用。
    */
-  defaultModels?: Partial<Record<AgentId, string>>;
+  defaultModels?: Partial<Record<string, string>>;
   /** 当前平台已知终端 ID；启动时仍会重新校验可用性。 */
   preferredTerminal?: string;
   /** 最近一次在该代理供应商下成功启动开发时使用的项目目录（仅 CLI 模式记录，用于下次弹窗预填）。 */
@@ -338,7 +338,7 @@ export interface ProxyTarget {
    * 支持模型的适用 Agent 映射：模型 ID → Agent 列表；
    * 未记录或空数组的模型默认不允许任何 Agent（默认拒绝）。
    */
-  supportedModelScopes?: Record<string, AgentId[]>;
+  supportedModelScopes?: Record<string, string[]>;
   /**
    * 支持模型的 wire API 能力映射：模型 ID → 允许的 wire API；
    * 未记录或空数组表示该模型不允许任何协议路径。
@@ -362,7 +362,7 @@ export interface ProxyConfig {
   version: 3;
   revision: number;
   /** 键存在表示用户显式接入该 Agent；缺失表示未接入。 */
-  agentConnections: Partial<Record<AgentId, AgentConnectionSettings>>;
+  agentConnections: Partial<Record<string, AgentConnectionSettings>>;
   targets: ProxyTarget[];
   localProxyBaseUrl: string;
   updatedAt: string;

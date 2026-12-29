@@ -1,5 +1,6 @@
 "use client";
 
+import {useObservedAgents} from "@/components/observed-agent";
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from "react";
 import {useRouter} from "next/navigation";
 import {ChevronDown, ChevronUp, CircleDollarSign, Coins, Send, Ticket} from "lucide-react";
@@ -280,6 +281,7 @@ interface LeaderboardRow {
  */
 const REORDER_CONTROL_HEIGHT = 124;
 
+/** 按统一时区加载用量和费用，展示真实的分组上限，并保留各维度下钻所需的原始标识。 */
 export function DashboardContent({initialQuery}: {initialQuery?: string}) {
   const router = useRouter();
   const initial = useMemo(() => parseInitialRange(initialQuery ?? ""), [initialQuery]);
@@ -664,9 +666,10 @@ export function DashboardContent({initialQuery}: {initialQuery?: string}) {
     });
   }, [data?.vendors, range]);
 
+  const observedAgents=useObservedAgents();
   const analysisAgents = useMemo<AnalysisRow[]>(() => {
     return agents.map(agent => ({
-      name: agentLabel(agent.agent),
+      name: observedAgents.get(agent.agent)?.label??agentLabel(agent.agent),
       color: agentBrandColor(agent.agent),
       href: tpHref(range, {agent: agent.agent}),
       totalTokens: agent.totalTokens,
@@ -674,7 +677,7 @@ export function DashboardContent({initialQuery}: {initialQuery?: string}) {
       requestCount: agent.requestCount,
       costPendingCount: agent.planEstimatedPending,
     }));
-  }, [agents, range]);
+  }, [agents, range, observedAgents]);
 
   const models = data?.models.items ?? [];
   const visibleModels = models.filter(model => !disabledModels.has(model.model));
@@ -790,7 +793,7 @@ export function DashboardContent({initialQuery}: {initialQuery?: string}) {
     return baseHref;
   }
 
-  /* 三列分析行渲染：名称 + 序号 + 数值 + 彩条 + 副行。
+  /** 三列分析行渲染：名称 + 序号 + 数值 + 彩条 + 副行。
      每列内按所选指标降序排列（“其他 N 个”聚合行固定置底），条长即占比，顺序即排名。 */
   function renderAnalysisRows(rows: AnalysisRow[]) {
     if (rows.length === 0) return <div className={styles.empty}>当前范围暂无消耗</div>;
@@ -805,7 +808,7 @@ export function DashboardContent({initialQuery}: {initialQuery?: string}) {
       const value = analysisMetricValue(row, analysisMetric);
       const width = max > 0 ? Math.max(2, (value / max) * 100) : 2;
       return (
-        <a key={row.name} className={styles.progressItemLink} href={row.href} title="查看对应请求明细">
+        <a key={row.href} className={styles.progressItemLink} href={row.href} title="查看对应请求明细">
           <div className={styles.progressItem}>
             <div className={styles.progressHeader}>
               <div className={styles.progressLabel}>
@@ -1183,6 +1186,7 @@ export function DashboardContent({initialQuery}: {initialQuery?: string}) {
                 </div>
                 <div className={`${styles.analysisCol} ${styles.analysisColAgent}`}>
                   <h3 className={styles.analysisColHeading}><i style={{background: AGENT_COLOR_FALLBACK}} />Agent</h3>
+                  {data?.agentsLimited?<small>Agent 统计受限，仅列出前 {analysisAgents.length} 个身份。</small>:null}
                   {renderAnalysisRows(analysisAgents)}
                 </div>
               </div>

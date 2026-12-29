@@ -1,4 +1,4 @@
-import {gatewayOwner} from "@/proxy/gateway-agents";
+import {CUSTOM_SCOPE_PREFIX,gatewayOwner} from "@/proxy/gateway-agents";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { opendir, realpath, rm, stat } from "fs/promises";
@@ -405,6 +405,8 @@ export class DevelopmentLaunchService {
     agentScope?: string[];
   }): Promise<DevelopmentCredentialMetadata> {
     const target = await this.resolveCredentialTarget(input.targetId);
+    // 普通密钥的动态授权只能由配置锁内的统一命令新增，不能从通用凭据 API 旁路。
+    if(input.agentScope?.some(id=>id.startsWith(CUSTOM_SCOPE_PREFIX)))throw new Error("GATEWAY_INVALID");
     const owner = gatewayOwner(credentialScope(input.agentScope));
     if (owner && !this.configProvider.getConfig().gatewayAgents?.some(agent => agent.id === owner)) throw new Error("GATEWAY_NOT_FOUND");
     validateSecret(input.secret);
@@ -523,7 +525,7 @@ export class DevelopmentLaunchService {
     // 凭据适用与创建/读取一致：显式记录勾选的 Agent，无「全部」值域。
     const agentScope = input.agentScope === undefined
       ? current.agentScope
-      : normalizeAgentScope(input.agentScope);
+      : [...normalizeAgentScope(input.agentScope),...(current.agentScope??[]).filter(value=>value.startsWith(CUSTOM_SCOPE_PREFIX))];
     if (input.secret) {
       validateSecret(input.secret);
       if (!await this.credentialStore.isAvailable()) throw new Error("CREDENTIAL_STORE_UNAVAILABLE");
@@ -587,11 +589,12 @@ export class DevelopmentLaunchService {
     if (!target) return;
     const remaining = await this.credentials.list(targetId);
     const development = target.development || {};
-    const nextDefaultCredentials: Record<string, string> = { ...(development.defaultCredentials || {}) };
+    const nextDefaultCredentials: Partial<Record<string, string>> = { ...(development.defaultCredentials || {}) };
     let changed = false;
     for (const [agent, credentialId] of Object.entries(nextDefaultCredentials)) {
       if (credentialId !== removedId) continue;
-      const candidate = remaining.find(item => agentScopeIncludes(item.agentScope, agent));
+      const scope=current.gatewayAgents?.some(item=>item.id===agent)?CUSTOM_SCOPE_PREFIX+agent:agent;
+      const candidate = remaining.find(item => agentScopeIncludes(item.agentScope,scope));
       if (candidate) {
         nextDefaultCredentials[agent] = candidate.id;
       } else {
@@ -607,8 +610,9 @@ export class DevelopmentLaunchService {
       defaultCredentials: nextDefaultCredentials,
     };
     await this.configProvider.updateConfig({
+      expectedRevision:current.revision,
       targetPatch: { id: targetId, target: { development: nextDevelopment } },
-    }).catch(() => undefined);
+    });
   }
 
   async start(input: DevelopmentStartInput): Promise<{

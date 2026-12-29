@@ -4,6 +4,9 @@ import {SearchableSelect} from "@/components/searchable-select";
 import {confirmDialog} from "@/components/confirm-dialog";
 import {ProxyFallbackDialog} from "./proxy-fallback-dialog";
 import {agentLabel, AGENT_CATALOG, agentCompatibleModelsForTarget, buildAgentDropPatch, protocolAgentsForTarget, resolveTargetAgentCapability, servedAgentsForTarget} from "@/components/proxy-management/agent-catalog";
+import {ResourceAgentPicker} from "./resource-agent-picker";
+import type {SaveAccess} from "./agent-access-wizard";
+import {keyEligible,agentDirectory} from "@/lib/agent-directory";
 import {gatewayOwner} from "@/proxy/gateway-agents";
 import {AgentScopePicker} from "@/components/agent-scope-picker";
 import {SecretRevealChip} from "./secret-reveal";
@@ -25,12 +28,15 @@ import {schedulePricingText, scheduleWindowText} from "@/lib/token-pricing-displ
 import {useGlobalTimeZone} from "@/lib/timezone-preference";
 import {RateTimelineList} from "@/components/rate-timeline-list";
 import type {CredentialItem, ModelDiscoverResponse} from "./proxy-management-types";
-import {agentScopeIncludes, KNOWN_AGENT_IDS, type AgentId, type ProxyConfig, type ProxyTarget, type ProxyTargetModelPricingOverride, type ProxyTargetPricingRates, type TemporalPriceSchedule} from "@/types";
+import {agentScopeIncludes, isKnownAgentId, KNOWN_AGENT_IDS, type AgentId, type ProxyConfig, type ProxyTarget, type ProxyTargetModelPricingOverride, type ProxyTargetPricingRates, type TemporalPriceSchedule} from "@/types";
 import styles from "./proxy-management.module.css";
 
 interface AgentScopeOption {id: AgentId; label: string; color?: "codex" | "claude" | "opencode" | "dsh" | "zcode";}
 
 interface ProxyResourcesTabProps {
+  /** 失效项仅维持正在编辑的行，不参与适用判断、探测、计价或默认值选择。 */
+  staleCredentials?:CredentialItem[];
+  onAccess?:SaveAccess;
   target: ProxyTarget;
   config: ProxyConfig;
   credentials: CredentialItem[];
@@ -64,7 +70,7 @@ interface ProxyResourcesTabProps {
   onRemoveTargetPrice: (targetModelId: string) => Promise<void>;
 }
 
-/** 管理目标模型与密钥。自研专用凭据独立展示，禁止进入普通模型发现和 CLI 适用编辑器。 */
+/** 管理目标模型与密钥。旧版专用凭据独立展示，禁止进入普通模型发现和 CLI 适用编辑器。 */
 export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
   const {target, config, credentials, pricingModels, busy, onSaveTargetPatch} = props;
   const [discovering, setDiscovering] = useState(false);
@@ -81,6 +87,7 @@ export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
   const [credentialDraft, setCredentialDraft] = useState({label: "", secret: "", rate: "1", scope: [] as AgentId[]});
   const [credentialError, setCredentialError] = useState("");
   const targetCredentials = credentials.filter(item => item.targetId === target.id);
+  const displayedKeys=targetCredentials.length?targetCredentials:props.staleCredentials??[];
   const officialPreset = isOfficialPresetTarget(target);
   const presetId = target.presetId || resolveOfficialPresetForTarget(target)?.id || "";
   // 适用选项必须与「供应商实际接入/支持的 Agent」联动：
@@ -305,7 +312,7 @@ export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
           && agentScopeIncludes(target.supportedModelScopes?.[modelId], agent));
         const globalManual = entry?.confidence === "user_override";
         return <Fragment key={modelId}>
-          <ModelRow target={target} config={config} modelId={modelId} entry={entry} override={override} scopeOptions={scopeOptions} defaultAgents={defaultAgents} targetCredentials={targetCredentials} fallbacks={target.supportedModelFallbacks?.[modelId] ?? []} onEditFallbacks={() => setFallbackModel(modelId)} onCascadeSupport={cascadeSupportChange} expanded={expandedModel === modelId} onToggle={() => setExpandedModel(current => current === modelId ? undefined : modelId)} onCollapse={() => setExpandedModel(undefined)} onSavePatch={onSaveTargetPatch} onRemove={() => removeModel(modelId)} onSaveGlobalPrice={props.onSaveGlobalPrice} onRemoveGlobalPrice={props.onRemoveGlobalPrice} onSaveTargetPrice={props.onSaveTargetPrice} onRemoveTargetPrice={props.onRemoveTargetPrice} />
+          <ModelRow onAccess={props.onAccess} target={target} config={config} modelId={modelId} entry={entry} override={override} scopeOptions={scopeOptions} defaultAgents={defaultAgents} targetCredentials={targetCredentials} fallbacks={target.supportedModelFallbacks?.[modelId] ?? []} onEditFallbacks={() => setFallbackModel(modelId)} onCascadeSupport={cascadeSupportChange} expanded={expandedModel === modelId} onToggle={() => setExpandedModel(current => current === modelId ? undefined : modelId)} onCollapse={() => setExpandedModel(undefined)} onSavePatch={onSaveTargetPatch} onRemove={() => removeModel(modelId)} onSaveGlobalPrice={props.onSaveGlobalPrice} onRemoveGlobalPrice={props.onRemoveGlobalPrice} onSaveTargetPrice={props.onSaveTargetPrice} onRemoveTargetPrice={props.onRemoveTargetPrice} />
         </Fragment>;
       })}</tbody></table></div>}
       {fallbackModel ? <ProxyFallbackDialog target={target} config={config} modelId={fallbackModel} busy={busy} onSave={fallbacks => saveModelFallbacks(fallbackModel, fallbacks)} onClose={() => setFallbackModel(undefined)} /> : null}
@@ -320,10 +327,11 @@ export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
         <button type="submit" className={styles.primaryButton}>保存到系统凭据库</button>
         {credentialError ? <p className={styles.errorText} role="alert">{credentialError}</p> : null}
       </form> : null}
-      {targetCredentials.length === 0 ? <p className={styles.emptyCompact}>该供应商还没有系统密钥。</p> : <div className={styles.credentialList}>{targetCredentials.map(item => {
+      {props.staleCredentials?.length?<p role="status" className={styles.modelHint}>正在刷新密钥权限，若长时间未恢复请刷新页面。</p>:null}
+      {displayedKeys.length === 0 ? <p className={styles.emptyCompact}>该供应商还没有系统密钥。</p> : <div className={styles.credentialList} inert={props.staleCredentials?.length?true:undefined}>{displayedKeys.map(item => {
         const owner = gatewayOwner(item.agentScope);
         if (owner) return <article key={item.id} className={styles.credentialRow}>
-          <div><strong>{item.label}</strong><small>自研 Agent · {owner} 专用 · 倍率 {item.rateMultiplier ?? 1}</small></div>
+          <div><strong>{item.label}</strong><small>自定义 Agent · {owner} 旧版专用 · 倍率 {item.rateMultiplier ?? 1}</small></div>
           <button type="button" className={styles.dangerTextButton} disabled={busy}
             onClick={() => void props.onDeleteCredential(item.id).catch(() => { /* 父组件已展示服务端拒绝原因。 */ })}>删除专用密钥</button>
         </article>;
@@ -331,14 +339,16 @@ export function ProxyResourcesTab(props: ProxyResourcesTabProps) {
           target.development?.defaultCredentials?.[agent] === item.id
           && servedSet.has(agent)
           && agentScopeIncludes(item.agentScope, agent));
-        return <CredentialRow key={item.id} item={item} target={target} config={config} credentials={credentials} targetCredentials={targetCredentials} scopeOptions={credentialScopeOptions} defaultAgents={defaultAgents} onUpdate={props.onUpdateCredential} onSaveTargetPatch={onSaveTargetPatch} onDelete={props.onDeleteCredential} onCascadeSupport={cascadeSupportChange} />;
+        return <CredentialRow onAccess={props.onAccess} key={item.id} item={item} target={target} config={config} credentials={credentials} targetCredentials={targetCredentials} scopeOptions={credentialScopeOptions} defaultAgents={defaultAgents} onUpdate={props.onUpdateCredential} onSaveTargetPatch={onSaveTargetPatch} onDelete={props.onDeleteCredential} onCascadeSupport={cascadeSupportChange} />;
       })}</div>}
     </section>
   </div>;
 }
 
-function ModelRow({target, config, modelId, entry, override, scopeOptions, defaultAgents, targetCredentials, fallbacks, onEditFallbacks, onCascadeSupport, expanded, onToggle, onCollapse, onSavePatch, onRemove, onSaveGlobalPrice, onRemoveGlobalPrice, onSaveTargetPrice, onRemoveTargetPrice}: {target: ProxyTarget; config: ProxyConfig; modelId: string; entry?: ModelPriceEntry; override?: ProxyTargetModelPricingOverride; scopeOptions: AgentScopeOption[]; defaultAgents: AgentId[]; targetCredentials: CredentialItem[]; fallbacks: string[]; onEditFallbacks: () => void; onCascadeSupport: (baseTarget: ProxyTarget, baseCredentials: CredentialItem[], nextTarget: ProxyTarget, nextCredentials: CredentialItem[]) => Promise<void>; expanded: boolean; onToggle: () => void; onCollapse: () => void; onSavePatch: (patch: Partial<ProxyTarget>, successMessage?: string) => Promise<void>; onRemove: () => void; onSaveGlobalPrice: (modelId: string, vendor: string, pricing: ProxyTargetPricingRates, priceSchedules?: unknown[]) => Promise<void>; onRemoveGlobalPrice: (modelId: string, vendor: string) => Promise<void>; onSaveTargetPrice: (targetModelId: string, pricing: ProxyTargetPricingRates, priceSchedules?: unknown[], currency?: "CNY" | "USD") => Promise<void>; onRemoveTargetPrice: (targetModelId: string) => Promise<void>}) {
+/** 按目标编辑模型适用与价格；动态身份变更交给统一关联服务。 */
+function ModelRow({onAccess, target, config, modelId, entry, override, scopeOptions, defaultAgents, targetCredentials, fallbacks, onEditFallbacks, onCascadeSupport, expanded, onToggle, onCollapse, onSavePatch, onRemove, onSaveGlobalPrice, onRemoveGlobalPrice, onSaveTargetPrice, onRemoveTargetPrice}: {onAccess?:SaveAccess; target: ProxyTarget; config: ProxyConfig; modelId: string; entry?: ModelPriceEntry; override?: ProxyTargetModelPricingOverride; scopeOptions: AgentScopeOption[]; defaultAgents: AgentId[]; targetCredentials: CredentialItem[]; fallbacks: string[]; onEditFallbacks: () => void; onCascadeSupport: (baseTarget: ProxyTarget, baseCredentials: CredentialItem[], nextTarget: ProxyTarget, nextCredentials: CredentialItem[]) => Promise<void>; expanded: boolean; onToggle: () => void; onCollapse: () => void; onSavePatch: (patch: Partial<ProxyTarget>, successMessage?: string) => Promise<void>; onRemove: () => void; onSaveGlobalPrice: (modelId: string, vendor: string, pricing: ProxyTargetPricingRates, priceSchedules?: unknown[]) => Promise<void>; onRemoveGlobalPrice: (modelId: string, vendor: string) => Promise<void>; onSaveTargetPrice: (targetModelId: string, pricing: ProxyTargetPricingRates, priceSchedules?: unknown[], currency?: "CNY" | "USD") => Promise<void>; onRemoveTargetPrice: (targetModelId: string) => Promise<void>}) {
   const scope = target.supportedModelScopes?.[modelId] || [];
+  const defaults=[...defaultAgents.map(agentLabel),...agentDirectory(config).filter(a=>a.kind==="custom"&&target.development?.defaultModels?.[a.id]===modelId).map(a=>a.label)];
   /* 币种展示（2026-10-08 用户确认，取代 2026-09-28 括号等值口径）：基础价格列仅按
      条目实际生效币种原样展示（标注 $/￥），不附人民币等值——逐请求与汇总换算由
      仪表盘 / Token 价格页承担。 */
@@ -349,7 +359,7 @@ function ModelRow({target, config, modelId, entry, override, scopeOptions, defau
   const modelScopeOptions = scopeOptions.filter(option => agentCompatibleModelsForTarget(target, option.id).includes(modelId));
   // 展示值与选项对齐：供应商已不再支持的 Agent 不在选项里，编辑时自然被剥离，不再隐藏残留。
   const modelScopeOptionsIds = new Set(modelScopeOptions.map(option => option.id));
-  const visibleScope = scope.filter(id => modelScopeOptionsIds.has(id));
+  const visibleScope = scope.filter(isKnownAgentId).filter(id => modelScopeOptionsIds.has(id));
   // 模型级 wire API 能力（目标声明 → 预设继承 → URL+模型家族推断）：在模型 ID 后展示，
   // 让用户理解「只有部分 Agent 可用」源于协议限制而非配置遗漏。
   const modelWireApis = resolveTargetModelWireApis(target, modelId);
@@ -470,13 +480,14 @@ function ModelRow({target, config, modelId, entry, override, scopeOptions, defau
       setSaving(false);
     }
   }
+  /** 预设范围调整只能修改自己的成员，保留同一模型上全部自定义身份。 */
   async function saveScope(rawNextScope: AgentId[]) {
     // 与展示选项对齐：供应商已不再支持的 Agent 不保留在适用中（联动取消）。
     const nextScope = rawNextScope.filter(id => modelScopeOptionsIds.has(id));
     const currentScope = target.supportedModelScopes?.[modelId];
     const nextScopes = {...target.supportedModelScopes};
     // 显式记录勾选结果：空数组（未选择任何 Agent）也如实落库，不删除为隐式状态。
-    nextScopes[modelId] = nextScope;
+    nextScopes[modelId] = [...nextScope,...(currentScope??[]).filter(id=>!isKnownAgentId(id))];
     const patch: Partial<ProxyTarget> = {supportedModelScopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined};
     // 二次确认：去掉某 Agent 的适用，且该模型是该 Agent 的默认模型时，需确认并自动切换默认模型。
     const removedAgents = modelScopeOptions
@@ -549,7 +560,7 @@ function ModelRow({target, config, modelId, entry, override, scopeOptions, defau
           取消当前供应商手工覆盖
         </button>
       : null;
-  return <><tr><td><strong>{modelId}</strong>{modelWireApis.length > 0 ? <small className={styles.modelWireApiHint}>（供应商支持协议：{wireApiProtocolLabel(modelWireApis)}）</small> : null}{peakValleyBadge}{promoBadge}{timelineBadge}{defaultAgents.length > 0 ? <span className={styles.defaultBadge}>{defaultAgents.map(agentLabel).join("、")} 默认</span> : null}{override ? <span className={styles.targetOverrideBadge}>当前供应商手工覆盖</span> : globalOverride ? <span className={styles.targetOverrideBadge}>全局手工覆盖</span> : null}</td><td>{modelScopeOptions.length === 0 ? <span className={styles.scopeEmpty}>无兼容的已接入 Agent</span> : <AgentScopePicker value={visibleScope} options={modelScopeOptions} compact onConfirm={saveScope} />}</td><td>{entry?.vendor || entry?.litellmProvider || target.pricing?.modelVendors?.[modelId]?.vendor || "—"}</td><td>{hasPeakValley ? <div className={styles.peakValleyStack}><span className={displayOverride ? styles.struck : ""}>高峰 {formatRates(displayOriginal ?? entry?.pricing, entryCurrency)}</span>{offPeakSchedule ? <span className={displayOverride ? styles.struck : ""}>闲时 {formatRates(offPeakSchedule.rates, entryCurrency)}</span> : null}</div> : <span className={displayOverride || activePromotion ? styles.struck : ""}>{displayOriginal ? formatRates(displayOriginal, entryCurrency) : basePrice}</span>}{displayOverride ? <small className={styles.overridePrice}>{override ? formatOverrideRates(override, entryCurrency) : formatRates(displayOverride.pricing, entryCurrency)}</small> : activePromotion?.priceOverride && entry?.pricing ? <small className={styles.overridePrice} title={`官方通道促销实扣价（${activePromotion.label ?? "限时促销"}，${promotionWindowLabel(activePromotion)}）；中转站目标按牌价计费`}>促销 {formatRates(overlayDisplayRates(entry.pricing, activePromotion.priceOverride), entryCurrency)}（{promotionWindowLabel(activePromotion)}）</small> : null}</td><td><button type="button" className={styles.textButton} onClick={onToggle}>{displayOverride ? "编辑定价" : "计费覆盖"}</button></td><td>{fallbacks.length === 0 ? <button type="button" className={styles.linkButton} onClick={onEditFallbacks}>+ 设置故障转移模型</button> : <span className={styles.fallbackChips}>{(() => {
+  return <><tr><td><strong>{modelId}</strong>{modelWireApis.length > 0 ? <small className={styles.modelWireApiHint}>（供应商支持协议：{wireApiProtocolLabel(modelWireApis)}）</small> : null}{peakValleyBadge}{promoBadge}{timelineBadge}{defaults.length > 0 ? <span className={styles.defaultBadge}>{defaults.join("、")} 默认</span> : null}{override ? <span className={styles.targetOverrideBadge}>当前供应商手工覆盖</span> : globalOverride ? <span className={styles.targetOverrideBadge}>全局手工覆盖</span> : null}</td><td>{<ResourceAgentPicker config={config} target={target} keys={targetCredentials} resource={{model:modelId}} options={modelScopeOptions} value={visibleScope} onPreset={saveScope} onAccess={onAccess}/>}</td><td>{entry?.vendor || entry?.litellmProvider || target.pricing?.modelVendors?.[modelId]?.vendor || "—"}</td><td>{hasPeakValley ? <div className={styles.peakValleyStack}><span className={displayOverride ? styles.struck : ""}>高峰 {formatRates(displayOriginal ?? entry?.pricing, entryCurrency)}</span>{offPeakSchedule ? <span className={displayOverride ? styles.struck : ""}>闲时 {formatRates(offPeakSchedule.rates, entryCurrency)}</span> : null}</div> : <span className={displayOverride || activePromotion ? styles.struck : ""}>{displayOriginal ? formatRates(displayOriginal, entryCurrency) : basePrice}</span>}{displayOverride ? <small className={styles.overridePrice}>{override ? formatOverrideRates(override, entryCurrency) : formatRates(displayOverride.pricing, entryCurrency)}</small> : activePromotion?.priceOverride && entry?.pricing ? <small className={styles.overridePrice} title={`官方通道促销实扣价（${activePromotion.label ?? "限时促销"}，${promotionWindowLabel(activePromotion)}）；中转站目标按牌价计费`}>促销 {formatRates(overlayDisplayRates(entry.pricing, activePromotion.priceOverride), entryCurrency)}（{promotionWindowLabel(activePromotion)}）</small> : null}</td><td><button type="button" className={styles.textButton} onClick={onToggle}>{displayOverride ? "编辑定价" : "计费覆盖"}</button></td><td>{fallbacks.length === 0 ? <button type="button" className={styles.linkButton} onClick={onEditFallbacks}>+ 设置故障转移模型</button> : <span className={styles.fallbackChips}>{(() => {
         const targetNames = new Map(config.targets.map(owner => [owner.id, owner.name || owner.id]));
         return fallbacks.map((gatewayModelId, index) => (
           <span key={gatewayModelId} className={styles.fallbackChip} title={`优先级 ${index + 1} · ${gatewayModelId}`}>
@@ -559,19 +570,21 @@ function ModelRow({target, config, modelId, entry, override, scopeOptions, defau
       })()}<button type="button" className={styles.textButton} onClick={onEditFallbacks}>编辑</button></span>}</td><td><button type="button" className={styles.iconButtonSmall} onClick={onRemove} aria-label={`移除 ${modelId}`}><Trash2 size={15} /></button></td></tr>{expanded ? <tr><td colSpan={7}><div className={styles.formStack}><div className={styles.overrideScopeRow}><label className={styles.overrideScopeSelect}><span>修改范围</span><select value={pricingScope} disabled={pricingScope === "global" && !canSaveGlobal} onChange={event => {const next = event.currentTarget.value as "global" | "target"; pricingScopeRef.current = next; setPricingScope(next);}}><option value="global">应用于价格中心（{pricingEntryVendor || "?"} + {modelId}）匹配的全部供应商（默认）</option><option value="target">仅应用于当前供应商</option></select></label><small className={styles.overrideScopeHint}>{pricingScope === "global" ? "写入价格中心唯一条目，所有使用该供应商+模型的供应商生效；当前供应商自身的单独定价统一到全局新值，其它供应商的单独定价保留。" : "写入当前供应商单独定价（应对中转站单独调价差异）；其它供应商仍使用价格中心价格。"}</small></div><div className={styles.overrideEditor}><span>{baseRateTitle}{entryCurrency === "USD" ? "（$ USD）" : entryCurrency === "CNY" ? "（￥ CNY）" : ""}</span><label className={styles.overrideRateField}><span>非缓存输入</span><input aria-label={baseRateAria("input")} inputMode="decimal" value={rates.input} onChange={event => updateRate("input", event.currentTarget.value)} /></label><label className={styles.overrideRateField}><span>缓存输入</span><input aria-label={baseRateAria("cachedInput")} inputMode="decimal" value={rates.cachedInput} onChange={event => updateRate("cachedInput", event.currentTarget.value)} /></label><label className={styles.overrideRateField}><span>输出</span><input aria-label={baseRateAria("output")} inputMode="decimal" value={rates.output} onChange={event => updateRate("output", event.currentTarget.value)} /></label>{activePromotion?.priceOverride && !displayOverride ? <small className={styles.overrideScopeHint}>已填入官方促销价（{activePromotion.label ?? "限时促销"}，{promotionWindowLabel(activePromotion)}）；保存将固化为手工覆盖，促销结束后不会自动回调牌价。</small> : null}</div>{entry?.priceSchedules?.length ? <div className={styles.overrideEditor}><span>闲时价格（非缓存输入 / 缓存输入 / 输出）</span><label className={styles.overrideRateField}><span>闲时 非缓存输入</span><input aria-label="闲时 非缓存输入" inputMode="decimal" value={offPeakRates?.input ?? ""} onChange={event => updateOffPeakRate("input", event.currentTarget.value)} /></label><label className={styles.overrideRateField}><span>闲时 缓存输入</span><input aria-label="闲时 缓存输入" inputMode="decimal" value={offPeakRates?.cachedInput ?? ""} onChange={event => updateOffPeakRate("cachedInput", event.currentTarget.value)} /></label><label className={styles.overrideRateField}><span>闲时 输出</span><input aria-label="闲时 输出" inputMode="decimal" value={offPeakRates?.output ?? ""} onChange={event => updateOffPeakRate("output", event.currentTarget.value)} /></label></div> : null}<div className={styles.overrideEditor}><span>长上下文档位（一般为空，不同上下文计价单位不同才需要填写）</span><label className={styles.overrideRateField}><span>阈值（token）</span><input aria-label="长上下文阈值" inputMode="decimal" value={rates.longContextThreshold} onChange={event => updateRate("longContextThreshold", event.currentTarget.value)} placeholder="如 272000，留空无" /></label><label className={styles.overrideRateField}><span>输入倍率</span><input aria-label="长上下文输入倍率" inputMode="decimal" value={rates.longContextInput} onChange={event => updateRate("longContextInput", event.currentTarget.value)} placeholder="如 2" /></label><label className={styles.overrideRateField}><span>输出倍率</span><input aria-label="长上下文输出倍率" inputMode="decimal" value={rates.longContextOutput} onChange={event => updateRate("longContextOutput", event.currentTarget.value)} placeholder="如 1.5" /></label></div>{entry?.priceSchedules?.length && scheduleWindowText(entry.priceSchedules, viewerTimeZone) ? <p className={styles.modelHint}>时段窗口：{scheduleWindowText(entry.priceSchedules, viewerTimeZone)}</p> : null}{saveError ? <p className={styles.errorText} role="alert">{saveError}</p> : null}{cancelOverrideButton}<button type="button" className={styles.primaryButton} onClick={() => void saveOverride()} disabled={saving || !overrideDirty} title={overrideDirty ? undefined : "内容未变化，无需保存"}>{saving ? "保存中…" : pricingScope === "global" ? "保存（全局）" : "保存（仅当前供应商）"}</button></div></td></tr> : null}</>;
 }
 
-function CredentialRow({item, target, config, credentials, targetCredentials, scopeOptions, defaultAgents, onUpdate, onSaveTargetPatch, onDelete, onCascadeSupport}: {item: CredentialItem; target: ProxyTarget; config: ProxyConfig; credentials: CredentialItem[]; targetCredentials: CredentialItem[]; scopeOptions: AgentScopeOption[]; defaultAgents: AgentId[]; onUpdate: ProxyResourcesTabProps["onUpdateCredential"]; onSaveTargetPatch: (patch: Partial<ProxyTarget>, successMessage?: string) => Promise<void>; onDelete: (id: string) => Promise<void>; onCascadeSupport: (baseTarget: ProxyTarget, baseCredentials: CredentialItem[], nextTarget: ProxyTarget, nextCredentials: CredentialItem[]) => Promise<void>}) {
+/** 普通凭据的适用范围和默认引用独立于密钥内容编辑。 */
+function CredentialRow({onAccess, item, target, config, credentials, targetCredentials, scopeOptions, defaultAgents, onUpdate, onSaveTargetPatch, onDelete, onCascadeSupport}: {onAccess?:SaveAccess; item: CredentialItem; target: ProxyTarget; config: ProxyConfig; credentials: CredentialItem[]; targetCredentials: CredentialItem[]; scopeOptions: AgentScopeOption[]; defaultAgents: AgentId[]; onUpdate: ProxyResourcesTabProps["onUpdateCredential"]; onSaveTargetPatch: (patch: Partial<ProxyTarget>, successMessage?: string) => Promise<void>; onDelete: (id: string) => Promise<void>; onCascadeSupport: (baseTarget: ProxyTarget, baseCredentials: CredentialItem[], nextTarget: ProxyTarget, nextCredentials: CredentialItem[]) => Promise<void>}) {
   const [editing, setEditing] = useState(false);
   const [label, setLabel] = useState(item.label);
   const [rate, setRate] = useState(String(item.rateMultiplier ?? 1));
-  const [scope, setScope] = useState<AgentId[]>((item.agentScope || []) as AgentId[]);
   const [secret, setSecret] = useState("");
   const [error, setError] = useState("");
+  const attached=agentDirectory(config).filter(a=>a.kind==="custom"&&keyEligible(item,target.id,a));
+  const defaults=[...defaultAgents.map(agentLabel),...attached.filter(a=>target.development?.defaultCredentials?.[a.id]===item.id).map(a=>a.label)];
   const oauthStatus = item.kind === "oauth" ? credentialOAuthStatus(item) : undefined;
   const oauthStatusMessage = oauthStatus && "message" in oauthStatus ? oauthStatus.message : "";
   const oauthExpired = oauthStatus?.state === "expired";
   // 展示值与选项对齐：供应商已不再支持的 Agent 不保留在适用中（联动取消）。
   const scopeOptionIds = new Set(scopeOptions.map(option => option.id));
-  const visibleScope = scope.filter(id => scopeOptionIds.has(id));
+  const visibleScope = (item.agentScope ?? []).filter(isKnownAgentId).filter(id => scopeOptionIds.has(id));
   /**
    * 适用 Agent 修改单独受控：点下拉框「确认修改」即立刻保存适用（只提交适用，不携带
    * 名称/内容/倍率，避免与「保存修改」互相干扰）；默认密钥跟随取消与模型适用级联同步执行。
@@ -609,7 +622,6 @@ function CredentialRow({item, target, config, credentials, targetCredentials, sc
     try {
       // 立即独立保存适用变更（不等待「保存修改」）。
       await onUpdate({credentialId: item.id, agentScope: nextScope});
-      setScope(nextScope);
       // 支持度级联：供应商不再服务的 Agent 从模型适用与默认链中联动取消，并自动取消接入。
       const nextCredentials = credentials.map(credential => credential.id === item.id
         ? {...credential, agentScope: nextScope}
@@ -630,7 +642,7 @@ function CredentialRow({item, target, config, credentials, targetCredentials, sc
       setError(cause instanceof Error ? cause.message : "保存密钥失败");
     }
   }
-  return <article className={styles.credentialRow}><div><strong>{item.label}{item.kind === "oauth" ? <span className={styles.oauthBadge}>OAuth</span> : <span className={styles.apiKeyBadge}>API Key</span>}{defaultAgents.length > 0 ? <span className={styles.defaultBadge}>{defaultAgents.map(agentLabel).join("、")} 默认</span> : null}</strong><span>密钥指纹 {formatCredentialFingerprint(item.fingerprintSuffix)}<SecretRevealChip kind="credential" targetId={target.id} credentialId={item.id} masked={formatCredentialFingerprint(item.fingerprintSuffix)} showMasked={false} label={`复制 ${item.label} 明文`} /></span><small>价格倍率 {item.rateMultiplier ?? 1} · 适用 {formatAgentScope(visibleScope)}</small>{item.kind === "oauth" && oauthStatusMessage ? <small className={oauthExpired ? styles.oauthExpired : styles.oauthHint}>{oauthStatusMessage}</small> : null}</div><div className={styles.inlineActions}><button type="button" className={styles.textButton} onClick={() => setEditing(value => !value)}>编辑</button><button type="button" className={styles.iconButtonSmall} onClick={() => void onDelete(item.id)} aria-label={`删除 ${item.label}`}><Trash2 size={15} /></button></div>{editing ? <div className={styles.credentialEditor}><input aria-label="密钥名称" value={label} onChange={event => setLabel(event.currentTarget.value)} /><input aria-label="替换密钥，可留空" type="password" value={secret} onChange={event => setSecret(event.currentTarget.value)} placeholder="替换密钥，可留空" /><input aria-label="价格倍率" inputMode="decimal" className={styles.credentialRateInput} value={rate} onChange={event => setRate(event.currentTarget.value)} /><AgentScopePicker value={visibleScope} options={scopeOptions} onConfirm={scope => void commitScope(scope)} /><button type="button" className={styles.primaryButton} onClick={() => void saveAll()}>保存修改</button>{error ? <p className={styles.errorText} role="alert">{error}</p> : null}</div> : null}</article>;
+  return <article className={styles.credentialRow}><div><strong>{item.label}{item.kind === "oauth" ? <span className={styles.oauthBadge}>OAuth</span> : <span className={styles.apiKeyBadge}>API Key</span>}{defaults.length > 0 ? <span className={styles.defaultBadge}>{defaults.join("、")} 默认</span> : null}</strong><span>密钥指纹 {formatCredentialFingerprint(item.fingerprintSuffix)}<SecretRevealChip kind="credential" targetId={target.id} credentialId={item.id} masked={formatCredentialFingerprint(item.fingerprintSuffix)} showMasked={false} label={`复制 ${item.label} 明文`} /></span><small>价格倍率 {item.rateMultiplier ?? 1} · 适用 {[...visibleScope.map(agentLabel),...attached.map(a=>a.label)].join("、")||"未选择"}</small>{item.kind === "oauth" && oauthStatusMessage ? <small className={oauthExpired ? styles.oauthExpired : styles.oauthHint}>{oauthStatusMessage}</small> : null}</div><div className={styles.inlineActions}><button type="button" className={styles.textButton} onClick={() => setEditing(value => !value)}>编辑</button><button type="button" className={styles.iconButtonSmall} onClick={() => void onDelete(item.id).catch(()=>{ /* 父组件已提示。 */ })} aria-label={`删除 ${item.label}`}><Trash2 size={15} /></button></div>{editing ? <div className={styles.credentialEditor}><input aria-label="密钥名称" value={label} onChange={event => setLabel(event.currentTarget.value)} /><input aria-label="替换密钥，可留空" type="password" value={secret} onChange={event => setSecret(event.currentTarget.value)} placeholder="替换密钥，可留空" /><input aria-label="价格倍率" inputMode="decimal" className={styles.credentialRateInput} value={rate} onChange={event => setRate(event.currentTarget.value)} /><ResourceAgentPicker config={config} target={target} keys={targetCredentials} resource={{key:item.id}} options={scopeOptions} value={visibleScope} onPreset={commitScope} onAccess={onAccess}/><button type="button" className={styles.primaryButton} onClick={() => void saveAll()}>保存修改</button>{error ? <p className={styles.errorText} role="alert">{error}</p> : null}</div> : null}</article>;
 }
 
 /** 适用展示：显式列出勾选的 Agent；未选择任何 Agent 时如实标注。 */

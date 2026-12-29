@@ -1,3 +1,4 @@
+import {ObservedAgentProvider} from "@/components/observed-agent";
 import type { Metadata } from "next";
 import {AppDialogs} from "@/components/confirm-dialog";
 import {CatalogMaintenanceBanner} from "@/components/catalog-maintenance-banner";
@@ -16,6 +17,7 @@ const THEME_INIT_SCRIPT = `(() => { try { const stored = localStorage.getItem("d
     middleware 重定向的 Location 改写为相对路径，跨主机重定向会原地打转。 */
 const CANONICAL_HOST_SCRIPT = `(() => { try { const h = location.hostname.toLowerCase(); if (h === "localhost" || h === "::1" || h === "[::1]") { location.replace(location.protocol + "//127.0.0.1" + (location.port ? ":" + location.port : "") + location.pathname + location.search + location.hash); } } catch {} })();`;
 
+/** 在全站数据页共享只含名称与图标的身份目录，避免将网关凭据传给展示组件。 */
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="zh-CN" suppressHydrationWarning>
@@ -29,7 +31,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
       </head>
       <body>
         <CatalogMaintenanceBanner />
-        {children}
+        <ObservedAgentProvider>{children}</ObservedAgentProvider>
         <AppDialogs />
       </body>
     </html>

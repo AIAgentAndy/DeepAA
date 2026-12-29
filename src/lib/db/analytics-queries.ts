@@ -208,6 +208,7 @@ export interface DashboardQueryResult {
     successRate: number | null;
     avgDurationMs: number | null;
   }>;
+  agentsLimited?:boolean;
   agents: Array<{agent: string; requestCount: number; totalTokens: number; paygCostNano: number; actualCostNano: number; marketCostNano: number;
     /** 入账冻结的套餐成本估算（人民币 nano）。 */
     planEstimatedNano: number;
@@ -260,6 +261,7 @@ const TREND_SELECT = `SUM(request_count) AS requestCount,
     SUM(CASE WHEN billing_channel IN ('plan','subscription') THEN request_count ELSE 0 END) AS planRequestCount,
     SUM(CASE WHEN billing_channel IN ('plan','subscription') THEN total_tokens ELSE 0 END) AS planTokens`;
 
+/** 从小时物化表按同一时间窗生成仪表盘，区分真实聚合总量和达到上限的维度列表。 */
 export async function loadAnalyticsDashboard(db: DeepaaDatabase, input: DashboardQueryInput): Promise<DashboardQueryResult> {
   const limit = Math.min(Math.max(1, input.limit ?? MAX_BREAKDOWN), MAX_BREAKDOWN);
   const where = `bucket_start_utc >= ? AND bucket_start_utc < ? AND ${MODEL_SCOPE_PREDICATE}`;
@@ -271,7 +273,11 @@ export async function loadAnalyticsDashboard(db: DeepaaDatabase, input: Dashboar
   const trend = loadTrend(db, input);
   const models = await loadModelTrend(db, input, limit);
   const vendors = await loadVendorStats(db, where, args, limit, targetInfos);
-  const agents = loadAgentStats(db, where, args, limit);
+  // 覆盖 64 个自定义身份和内置客户端；历史外部来源仍以哨兵明确指出截断。
+  const agentLimit=Math.min(80,Math.max(1,Math.trunc(input.limit??80)));
+  const agentRows=loadAgentStats(db,where,args,agentLimit+1);
+  const agentsLimited=agentRows.length>agentLimit;
+  const agents=agentRows.slice(0,agentLimit);
   const plans = await loadPlanChannelBreakdown(db, where, args, input, targetInfos);
   const costLeaderboard = await loadCostLeaderboard(db, where, args, targetInfos);
   const heatmap = loadHeatmap(db, input);
@@ -293,14 +299,15 @@ export async function loadAnalyticsDashboard(db: DeepaaDatabase, input: Dashboar
     models,
     vendors,
     agents,
+    agentsLimited,
     plans,
     costLeaderboard,
     heatmap,
     freshness,
     candidateCount,
     processedCount,
-    limited: candidateCount > processedCount,
-    hasMore: candidateCount > processedCount,
+    limited: agentsLimited || candidateCount > processedCount,
+    hasMore: agentsLimited || candidateCount > processedCount,
   };
 }
 
@@ -967,4 +974,29 @@ function formatLocalDayKey(cursor: Date): string {
   const month = String(cursor.getUTCMonth() + 1).padStart(2, "0");
   const day = String(cursor.getUTCDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+/** 单身份今日概览。按小时等值、Agent 两段索引精确定位，先限制事实行再汇总。受限时计数是下界。 */
+export function loadAgentOverview(db:DeepaaDatabase,id:string,start:string,end:string,limit=2048){
+  const from=Date.parse(start),until=Date.parse(end);
+  if(!Number.isFinite(from)||!Number.isFinite(until)||from>=until||until-from>26*HOUR_MS
+    ||!Number.isInteger(limit)||limit<1||limit>2048)throw new Error("INVALID_RANGE");
+  const hours:string[]=[];
+  for(let cursor=Math.floor(from/HOUR_MS)*HOUR_MS;cursor<until;cursor+=HOUR_MS)hours.push(new Date(cursor).toISOString());
+  const row=db.prepare(`WITH hits AS MATERIALIZED (
+    SELECT model,request_count,total_tokens,result_class,actual_cost_nano,plan_estimated_nano,
+      plan_estimated_pending_request_count,last_ledger_created_at,unpriced_request_count
+    FROM analytics_hourly_facts INDEXED BY idx_analytics_hourly_agent
+    WHERE bucket_start_utc IN (${hours.map(()=>"?").join(",")}) AND agent_id=?
+    ORDER BY bucket_start_utc DESC LIMIT ?
+  ), windowed AS (SELECT * FROM hits LIMIT ?)
+  SELECT (SELECT COUNT(*) FROM hits) AS processedCount,COALESCE(SUM(request_count),0) AS requestCount,
+    COALESCE(SUM(total_tokens),0) AS totalTokens,MAX(last_ledger_created_at) AS lastActivity,
+    COALESCE(SUM(CASE WHEN ${CONSUMPTION_RESULT_SCOPE} THEN actual_cost_nano + plan_estimated_nano ELSE 0 END),0) AS costNano,
+    COALESCE(SUM(CASE WHEN ${CONSUMPTION_RESULT_SCOPE} THEN plan_estimated_pending_request_count ELSE 0 END),0) AS pending,
+    COALESCE(SUM(CASE WHEN ${CONSUMPTION_RESULT_SCOPE} THEN unpriced_request_count ELSE 0 END),0) AS unpriced
+    FROM windowed WHERE ${MODEL_SCOPE_PREDICATE}`).get(...hours,id,limit+1,limit) as {
+      processedCount:number;requestCount:number;totalTokens:number;lastActivity:string|null;costNano:number;pending:number;unpriced:number
+    };
+  return {...row,candidateCount:row.processedCount,limited:row.processedCount>limit};
 }

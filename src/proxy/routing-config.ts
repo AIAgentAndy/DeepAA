@@ -1,4 +1,5 @@
-import {parseGatewayAgents, type GatewayAgent} from "./gateway-agents.js";
+import type {GatewayAgent} from "./gateway-agents.js";
+import {readGatewayProfiles} from "./gateway-config.js";
 import {randomUUID} from "node:crypto";
 import {watch, type FSWatcher} from "node:fs";
 import {stat} from "node:fs/promises";
@@ -295,7 +296,7 @@ function parseRoutingSnapshot(raw: unknown, localProxyBaseUrl: string): RoutingS
     if (byId.has(target.id)) throw new Error(`Duplicate routing target id: ${target.id}`);
     byId.set(target.id, target);
   }
-  const clients = parseGatewayAgents(value.gatewayAgents);
+  const clients = readGatewayProfiles(value);
   for (const client of clients) {
     for (const grant of client.grants) {
       const rawTarget = value.targets.find((row: unknown) => isRecord(row) && row.id === grant.targetId);

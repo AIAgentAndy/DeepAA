@@ -58,8 +58,12 @@ export function useGlobalTimeZone(): {value: string; label: string; offsetMinute
   useEffect(() => {
     setValue(readGlobalTimeZone());
     const unsubscribe = subscribeGlobalTimeZone(setValue);
+    /** 其他标签页改动或清空时先失效本页缓存，重读后再计算查询日界线。 */
     function handleStorage(event: StorageEvent): void {
-      if (event.key === STORAGE_KEY) setValue(readGlobalTimeZone());
+      if (event.key === STORAGE_KEY || event.key === null) {
+        cached=undefined;
+        setValue(readGlobalTimeZone());
+      }
     }
     window.addEventListener("storage", handleStorage);
     return () => {

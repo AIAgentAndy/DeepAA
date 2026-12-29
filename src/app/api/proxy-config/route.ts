@@ -18,6 +18,7 @@ import {
   waitForRoutingRevision,
 } from "@/lib/proxy-routing-status";
 import { ProxyConfigStore, type AgentConnectionPatchUpdate, type ProxyConfigUpdate, type TargetPricingOverrideUpdate } from "@/proxy-config";
+import {parseAccessPatch} from "@/lib/agent-bindings";
 import {parseAgentPatch} from "@/proxy/gateway-agents";
 import {isKnownGatewayAgent} from "@/lib/agent-registry";
 import type {ProxyTarget} from "@/types";
@@ -91,12 +92,17 @@ export function normalizeProxyConfigUpdate(body: Record<string, unknown>): Proxy
     "targetDelete",
     "agentConnectionPatch",
     "gatewayAgentPatch",
+    "agentAccessPatch",
     "localProxyBaseUrl",
   ]);
   if (Object.keys(body).some(key => !allowedKeys.has(key))) throw new Error("INVALID_REQUEST");
   if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 1) throw new Error("INVALID_REQUEST");
   const update: ProxyConfigUpdate = {expectedRevision: Number(body.expectedRevision)};
   let mutationCount = 0;
+  if (body.agentAccessPatch !== undefined) {
+    update.agentAccessPatch=parseAccessPatch(body.agentAccessPatch);
+    mutationCount++;
+  }
   if (body.gatewayAgentPatch !== undefined) {
     update.gatewayAgentPatch = parseAgentPatch(body.gatewayAgentPatch);
     mutationCount += 1;

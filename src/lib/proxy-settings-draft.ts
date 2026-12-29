@@ -8,6 +8,8 @@ import { validateTargetModelFallbacks } from "./proxy-management-domain";
 
 /** 校验并归一化单个代理供应商草稿的选项。 */
 export interface SingleTargetDraftOptions {
+  /** 动态身份只使用已加载的授权视图校验故障转移，不能从草稿反推接入权限。 */
+  gatewayAgents?: ProxyConfig["gatewayAgents"];
   /** 本地代理入口地址；V3 只用于保持调用签名稳定，不再写入供应商。 */
   localProxyBaseUrl?: string;
   /** 其余代理供应商，用于路由 ID 和双协议上游 URL 唯一性校验。 */
@@ -169,7 +171,7 @@ export function normalizeSingleTargetDraft(
     errors.push(`${label} 的 Anthropic 上游 URL 与其他供应商重复`);
   }
   // 备份模型链：条目指向、Agent 适用交集与上限校验（删除级联由服务端 prune 兜底）。
-  errors.push(...validateTargetModelFallbacks(target, [target, ...otherTargets]));
+  errors.push(...validateTargetModelFallbacks(target, [target, ...otherTargets], options.gatewayAgents));
 
   if (errors.length > 0) {
     return { ok: false, errors };

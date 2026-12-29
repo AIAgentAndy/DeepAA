@@ -105,6 +105,8 @@ export function resolveProxyOnboardingStartStep(input: {
     return null;
   }
 
+  // 独立网关身份不参与 CLI 候选；已验证的专用旧凭据可能不在预设的密钥列表内。
+  if (target.enabled && config.gatewayAgents?.some(item => item.enabled && item.grants.some(grant => grant.targetId === target.id))) return null;
   if (!isSubscriptionTarget(target) && !credentials.some(item => item.targetId === target.id)) return "credentials";
   // 完全没有 wire 兼容模型（含白名单为空、或声明过期为空数组）时进入探测步骤，
   // 由重新确认按当前 URL 重算模型协议能力，避免落进无可选 Agent 的死胡同。
@@ -444,10 +446,11 @@ export const MAX_TARGET_MODEL_FALLBACKS = 5;
 
 /** 模型的可服务协议维度：(Agent, wireApi) 对——故障转移按该粒度判定兼容。 */
 export interface ServableBinding {
-  agent: AgentId;
+  agent: string;
   wireApi: WireApi;
 }
 
+/** 同名模型只在同一身份、同一协议下允许透明故障转移。 */
 function bindingKey(binding: ServableBinding): string {
   return `${binding.agent}::${binding.wireApi}`;
 }
@@ -459,7 +462,7 @@ function bindingKey(binding: ServableBinding): string {
  * 默认凭据；订阅/透传要求 binding 声明 supportsSubscription）。不包含「Agent 接入
  * 绑定」维度——绑定只影响 CLI 配置同步，不影响网关手工请求。
  */
-export function servableBindingsForModel(target: ProxyTarget, modelId: string): ServableBinding[] {
+export function servableBindingsForModel(target: ProxyTarget, modelId: string, profiles?: ProxyConfig["gatewayAgents"]): ServableBinding[] {
   const modelWireApis = resolveTargetModelWireApis(target, modelId);
   if (modelWireApis.length === 0) return [];
   const passthrough = target.billingChannel === "subscription" || target.credentialMode === "passthrough";
@@ -476,6 +479,19 @@ export function servableBindingsForModel(target: ProxyTarget, modelId: string): 
       result.push({agent, wireApi: binding.wireApi});
     }
   }
+  // 仅允许调用方传入经服务端核准的动态路由。不能用模型 scope 推断某个客户端有全部 wire。
+  if (!passthrough) {
+    for (const profile of profiles ?? []) {
+      const credential = target.development?.defaultCredentials?.[profile.id];
+      if (!credential || !target.supportedModelScopes?.[modelId]?.includes(profile.id)) continue;
+      const grant = profile.grants.find(g => g.targetId === target.id && g.credentialId === credential);
+      for (const route of grant?.routes ?? []) {
+        if (route.modelId === modelId && modelWireApis.includes(route.wireApi)) {
+          result.push({agent: profile.id, wireApi: route.wireApi});
+        }
+      }
+    }
+  }
   return result;
 }
 
@@ -485,9 +501,9 @@ export function modelServableForAgent(target: ProxyTarget, modelId: string, agen
 }
 
 /** 模型在目标上真实可服务的 Agent 集合（按注册表顺序）；即该模型在各 CLI 模型列表中出现的维度。 */
-export function servableAgentsForModel(target: ProxyTarget, modelId: string): AgentId[] {
-  const agents: AgentId[] = [];
-  for (const binding of servableBindingsForModel(target, modelId)) {
+export function servableAgentsForModel(target: ProxyTarget, modelId: string, profiles?: ProxyConfig["gatewayAgents"]): string[] {
+  const agents: string[] = [];
+  for (const binding of servableBindingsForModel(target, modelId, profiles)) {
     if (!agents.includes(binding.agent)) agents.push(binding.agent);
   }
   return agents;
@@ -509,6 +525,7 @@ export function isPassthroughFailoverTarget(target: ProxyTarget): boolean {
 export function validateTargetModelFallbacks(
   target: ProxyTarget,
   allTargets: readonly ProxyTarget[],
+  profiles?: ProxyConfig["gatewayAgents"],
 ): string[] {
   const errors: string[] = [];
   const fallbacks = target.supportedModelFallbacks;
@@ -518,7 +535,7 @@ export function validateTargetModelFallbacks(
     if (entries.length > MAX_TARGET_MODEL_FALLBACKS) {
       errors.push(`${label} 的模型 ${modelId} 故障转移模型最多 ${MAX_TARGET_MODEL_FALLBACKS} 个`);
     }
-    const primaryBindings = new Set(servableBindingsForModel(target, modelId).map(bindingKey));
+    const primaryBindings = new Set(servableBindingsForModel(target, modelId, profiles).map(bindingKey));
     entries.forEach((entry, index) => {
       const parsed = parseGatewayModelId(entry);
       if (!parsed) {
@@ -535,13 +552,47 @@ export function validateTargetModelFallbacks(
         return;
       }
       const hasSharedBinding = primaryBindings.size > 0
-        && servableBindingsForModel(owner, parsed.modelId).some(binding => primaryBindings.has(bindingKey(binding)));
+        && servableBindingsForModel(owner, parsed.modelId, profiles).some(binding => primaryBindings.has(bindingKey(binding)));
       if (!hasSharedBinding) {
         errors.push(`${label} 的模型 ${modelId} 故障转移模型「${parsed.modelId}」与主模型没有共同可用的 Agent 协议（适用范围、协议或凭据不匹配），无法实现故障转移`);
       }
     });
   }
   return errors;
+}
+
+/** 检查单条备份链是否有可同时使用两端的身份和协议，同名模型不能只按名称连接。 */
+function sharedFallbackBindings(config: ProxyConfig, target: ProxyTarget, modelId: string, entry: string) {
+  const parsed = parseGatewayModelId(entry);
+  const owner = config.targets.find(item => item.id === parsed?.targetId);
+  if (!parsed || !owner) return [];
+  const keys = new Set(servableBindingsForModel(owner, parsed.modelId, config.gatewayAgents).map(bindingKey));
+  return servableBindingsForModel(target, modelId, config.gatewayAgents).filter(binding => keys.has(bindingKey(binding)));
+}
+
+/**
+ * 撤销权限优先。只清理由动态身份支撑、随本次撤销失去最后一个共同协议的旧条目。
+ * 新填的错误链仍走严格校验，其它身份仍能使用的链保持顺序，临时停用不清配置。
+ */
+export function pruneRevokedAgentFallbacks(previous: ProxyConfig, next: ProxyConfig) {
+  if (!previous.gatewayAgents?.length) return;
+  const clients = new Set(previous.gatewayAgents.map(item => item.id));
+  for (const target of next.targets) {
+    const chains = target.supportedModelFallbacks;
+    if (!chains) continue;
+    const old = previous.targets.find(item => item.id === target.id);
+    if (!old?.supportedModelFallbacks) continue;
+    for (const [model, entries] of Object.entries(chains)) {
+      const kept = entries.filter(entry => {
+        if (!old.supportedModelFallbacks?.[model]?.includes(entry)) return true;
+        if (sharedFallbackBindings(next, target, model, entry).length) return true;
+        return !sharedFallbackBindings(previous, old, model, entry).some(binding => clients.has(binding.agent));
+      });
+      if (kept.length) chains[model] = kept;
+      else delete chains[model];
+    }
+    if (!Object.keys(chains).length) delete target.supportedModelFallbacks;
+  }
 }
 
 /** 故障转移模型候选（弹层候选区与已选回显共用）：网关模型串 + 模型/供应商/可服务 Agent 元数据。 */
@@ -551,7 +602,7 @@ export interface FallbackCandidateOption {
   targetId: string;
   targetName: string;
   /** 该候选模型在其目标上真实可服务的 Agent 集合（网关 /v1/models 同口径）。 */
-  agents: AgentId[];
+  agents: string[];
 }
 
 /**
@@ -565,8 +616,11 @@ export function collectFallbackCandidateOptions(
   primaryTarget: ProxyTarget,
   allTargets: readonly ProxyTarget[],
   primaryModelId: string,
+  profiles?: ProxyConfig["gatewayAgents"],
 ): FallbackCandidateOption[] {
-  const primaryBindings = new Set(servableBindingsForModel(primaryTarget, primaryModelId).map(bindingKey));
+  // 停用时保留已配置的备份链，选择新候选时只展示可实际调用的身份。
+  const active = profiles?.filter(profile => profile.enabled);
+  const primaryBindings = new Set(servableBindingsForModel(primaryTarget, primaryModelId, active).map(bindingKey));
   if (primaryBindings.size === 0) return [];
   const selfGatewayModelId = buildGatewayModelId(primaryTarget.id, primaryModelId);
   const result: FallbackCandidateOption[] = [];
@@ -575,9 +629,9 @@ export function collectFallbackCandidateOptions(
     for (const modelId of owner.supportedModels) {
       const gatewayModelId = buildGatewayModelId(owner.id, modelId);
       if (gatewayModelId === selfGatewayModelId) continue;
-      const bindings = servableBindingsForModel(owner, modelId);
+      const bindings = servableBindingsForModel(owner, modelId, active);
       if (!bindings.some(binding => primaryBindings.has(bindingKey(binding)))) continue;
-      const agents: AgentId[] = [];
+      const agents: string[] = [];
       for (const binding of bindings) {
         if (!agents.includes(binding.agent)) agents.push(binding.agent);
       }
