@@ -1,4 +1,5 @@
 import type {DeepaaDatabase} from "@/lib/db/sqlite-driver";
+import {latestPlanQuotaBatch} from "./active-plan-quota";
 import {DEFAULT_USD_CNY_RATE, resolveFxRate, type PlanCreditRules} from "@/lib/pricing";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -203,29 +204,39 @@ export function computePlanEstimateForLedger(input: {
 }
 
 /**
- * 每目标各（密钥×窗口）最新快照额度合计：fx 无关的原始窗口表，供派生器缓存；
+ * 每目标最新批次内各（密钥×窗口）额度合计，供派生器缓存。
+ * 按目标索引跳读，目标数和额度条目均有上限，预算耗尽不使用残缺批次。
  * 展示语义（最长窗口选择、OpenCode Go 美元额度折算）由 resolvePlanQuotaTotal 按请求时汇率完成。
  */
 export function loadPlanQuotaWindows(db: DeepaaDatabase): Map<string, PlanQuotaWindows> {
   try {
-    const rows = db.prepare(`SELECT target_id, COALESCE(credential_id, '') AS credential_id,
-      window_label, total, provider_type, unit, MAX(captured_at) AS captured_at
+    const readBatch = db.prepare(`SELECT window_label, total, provider_type, unit, MAX(id)
       FROM plan_quota_snapshots
-      WHERE total IS NOT NULL AND total > 0
-      GROUP BY target_id, COALESCE(credential_id, ''), window_label
-      ORDER BY captured_at DESC
-      LIMIT ${PLAN_QUOTA_SCAN}`).all() as Array<{target_id: string; credential_id: string; window_label: string; total: number; provider_type: string; unit?: string | null}>;
+      WHERE target_id = ? AND captured_at = ? AND total > 0
+      GROUP BY credential_id, window_label LIMIT ?`);
     const result = new Map<string, PlanQuotaWindows>();
-    for (const row of rows) {
-      const windows = result.get(row.target_id) ?? new Map<string, {total: number; providerType: string; unit?: string}>();
-      const existing = windows.get(row.window_label);
-      const unit = typeof row.unit === "string" && row.unit ? row.unit : existing?.unit;
-      windows.set(row.window_label, {
-        total: (existing?.total ?? 0) + Number(row.total),
-        providerType: row.provider_type,
-        ...(unit !== undefined ? {unit} : {}),
-      });
-      result.set(row.target_id, windows);
+    let afterTargetId = "";
+    let remaining = PLAN_QUOTA_SCAN;
+    for (let i = 0; i < PLAN_QUOTA_SCAN && remaining > 0; i++) {
+      const batch = latestPlanQuotaBatch(db, {afterTargetId});
+      if (!batch) break;
+      afterTargetId = batch.targetId;
+      const rows = readBatch.all(batch.targetId, batch.capturedAt, remaining + 1) as Array<{
+        window_label: string; total: number; provider_type: string; unit: string | null;
+      }>;
+      if (rows.length > remaining) break;
+      remaining -= rows.length;
+      const windows: PlanQuotaWindows = new Map();
+      for (const row of rows) {
+        const existing = windows.get(row.window_label);
+        const unit = row.unit || existing?.unit;
+        windows.set(row.window_label, {
+          total: (existing?.total ?? 0) + row.total,
+          providerType: row.provider_type,
+          ...(unit !== undefined ? {unit} : {}),
+        });
+      }
+      if (windows.size > 0) result.set(batch.targetId, windows);
     }
     return result;
   } catch {

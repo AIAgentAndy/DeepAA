@@ -9,7 +9,7 @@
  * 由既有 rollup 重滚）、只单向补写 unavailable → estimated（条件 UPDATE 原子幂等，
  * 绝不覆盖任何已估算行）。
  *
- * 锚窗制（2026-10-09 用户确认）：按目标实际存在的快照窗口静态选最长锚窗
+ * 锚窗制：按目标最近一次非空同步批次选最长锚窗
  * （monthly/30d > weekly 系 > 5h），配对失败不降级到短窗——同一目标相邻时段的价值
  * 基数不再混用（旧行为：周窗平Δ → 跌 5h，42% 行按 5h 时间份额计价）。
  *
@@ -26,12 +26,15 @@
  * 不参与：分摊按市价份额，none 行结构上不可能被补写。
  */
 import type {DeepaaDatabase} from "@/lib/db/sqlite-driver";
+import {latestPlanQuotaBatch} from "@/lib/db/active-plan-quota";
 import {readLatestUsdCnyRate} from "@/lib/db/plan-real-cost";
 import {resolvePlanEstimateStrategy} from "./registry";
 import {
   buildQuotaDeltaDetail,
   computeQuotaDeltaAllocation,
+  continuousQuotaHistory,
   type BackfillCandidate,
+  type QuotaBatch,
   type PairedQuotaSnapshot,
 } from "./strategy";
 
@@ -66,13 +69,6 @@ export type PlanEstimateBackfillOutcome =
       ratioFallbackRows?: number;
     };
 
-interface AggregatedSnapshotBatch {
-  capturedAt: string;
-  used: number;
-  total: number;
-  resetAt: string | null;
-}
-
 interface SettlementCursor {
   capturedAt: string;
   used: number;
@@ -89,17 +85,18 @@ function pendingRowsExist(db: DeepaaDatabase, targetId: string): boolean {
     LIMIT 1`).get(targetId) !== undefined;
 }
 
-/** 锚窗选择（F2）：目标实际存在快照的窗口里取策略优先序（最长）第一个。 */
+/** 仅在同一次成功同步的窗口集合中选最长锚窗，绝不重用停更的长窗口。 */
 function anchorWindowLabel(
   db: DeepaaDatabase,
   targetId: string,
+  capturedAt: string,
   priority: readonly string[],
   windowDays: Readonly<Record<string, number>>,
 ): string | undefined {
   const rows = db.prepare(`
     SELECT DISTINCT window_label FROM plan_quota_snapshots
-    WHERE target_id = ? AND used IS NOT NULL AND total IS NOT NULL`)
-    .all(targetId) as Array<{window_label: string}>;
+    WHERE target_id = ? AND captured_at = ? AND used IS NOT NULL AND total > 0
+    LIMIT 64`).all(targetId, capturedAt) as Array<{window_label: string}>;
   const available = new Set(rows.map(row => row.window_label));
   for (const label of priority) {
     if (available.has(label) && windowDays[label] !== undefined) return label;
@@ -107,21 +104,37 @@ function anchorWindowLabel(
   return undefined;
 }
 
-/** 锚窗快照批（按 captured_at 聚合多密钥、升序、30 天回看有界）。 */
+/**
+ * 按索引从最新批次向前取，防止高频同步把最近的变化挤出上限。
+ * 同一批只聚合当前锚窗的多密钥值，保留缺窗及优先级变化的断点，禁止跨断点配对。
+ */
 function snapshotBatches(
   db: DeepaaDatabase,
   targetId: string,
   windowLabel: string,
+  windowDays: number,
+  higherPriority: readonly string[],
   lookbackStartIso: string,
-): AggregatedSnapshotBatch[] {
-  return db.prepare(`
-    SELECT captured_at AS capturedAt, SUM(used) AS used, SUM(total) AS total, MAX(reset_at) AS resetAt
-    FROM plan_quota_snapshots
-    WHERE target_id = ? AND window_label = ? AND used IS NOT NULL AND total IS NOT NULL
-      AND captured_at >= ?
+  latestAt: string,
+) {
+  const higher = higherPriority.length
+    ? `MAX(window_label IN (${higherPriority.map(() => "?").join(",")}) AND used IS NOT NULL AND total > 0)`
+    : "0";
+  const rows = db.prepare(`
+    SELECT captured_at AS capturedAt,
+      SUM(used) FILTER (WHERE window_label = ?) AS used,
+      SUM(total) FILTER (WHERE window_label = ?) AS total,
+      CASE WHEN ${higher} THEN NULL ELSE MAX(reset_at) FILTER (WHERE window_label = ?) END AS resetAt
+    FROM plan_quota_snapshots INDEXED BY idx_plan_quota_target_time
+    WHERE target_id = ? AND captured_at >= ? AND captured_at <= ?
     GROUP BY captured_at
-    ORDER BY captured_at ASC
-    LIMIT ${MAX_SETTLEMENT_BATCHES}`).all(targetId, windowLabel, lookbackStartIso) as AggregatedSnapshotBatch[];
+    ORDER BY captured_at DESC
+    LIMIT ${MAX_SETTLEMENT_BATCHES + 1}`)
+    .all(windowLabel, windowLabel, ...higherPriority, windowLabel, targetId, lookbackStartIso, latestAt) as QuotaBatch[];
+  const truncated = rows.length > MAX_SETTLEMENT_BATCHES;
+  if (truncated) rows.pop();
+  const oldestBatchAt = rows.at(-1)?.capturedAt;
+  return {...continuousQuotaHistory(rows.reverse(), windowLabel, windowDays), truncated, oldestBatchAt};
 }
 
 function readSettlementCursor(
@@ -177,8 +190,8 @@ function collectCandidates(
     FROM usage_ledger
     WHERE target_id = ?
       AND billing_channel IN ('plan', 'subscription')
-    AND plan_estimated_status = 'unavailable'
-    AND created_at >= ? AND created_at < ?
+      AND plan_estimated_status = 'unavailable' AND reference_cost_nano > 0
+      AND created_at >= ? AND created_at < ?
     ORDER BY created_at ASC, exchange_id ASC
     LIMIT ?`).all(targetId, periodFrom, periodTo, limit) as BackfillCandidate[];
 }
@@ -330,15 +343,21 @@ export function runPlanEstimateBackfill(
   /* 属性收窄不进闭包（settle 在下方定义），先提为常量。 */
   const monthlyFee = input.monthlyFee;
   const feeCurrency = input.feeCurrency === "USD" ? "USD" : "CNY";
-  const maxRows = input.maxRows ?? MAX_PLAN_ESTIMATE_BACKFILL_ROWS;
+  const maxRows = Math.min(input.maxRows ?? MAX_PLAN_ESTIMATE_BACKFILL_ROWS, MAX_PLAN_ESTIMATE_BACKFILL_ROWS);
+  if (!Number.isInteger(maxRows) || maxRows <= 0) return {status: "skip", reason: "invalid_row_budget"};
   const strategy = resolvePlanEstimateStrategy(input.providerType);
-  const anchor = anchorWindowLabel(db, input.targetId, strategy.windowPriority, strategy.windowDays);
+  const latest = latestPlanQuotaBatch(db, {targetId: input.targetId});
+  if (!latest) return {status: "skip", reason: "no_pairable_window"};
+  const anchor = anchorWindowLabel(db, input.targetId, latest.capturedAt, strategy.windowPriority, strategy.windowDays);
   if (anchor === undefined) return {status: "skip", reason: "no_pairable_window"};
   const windowDays = strategy.windowDays[anchor]!;
 
   const lookbackStartIso = new Date(Date.now() - PLAN_ESTIMATE_BACKFILL_LOOKBACK_MS).toISOString();
-  const batches = snapshotBatches(db, input.targetId, anchor, lookbackStartIso);
-  if (batches.length === 0) return {status: "skip", reason: "no_pairable_window"};
+  const {batches, interruptedAt, truncated, oldestBatchAt} = snapshotBatches(
+    db, input.targetId, anchor, windowDays, strategy.windowPriority.slice(0, strategy.windowPriority.indexOf(anchor)),
+    lookbackStartIso, latest.capturedAt,
+  );
+  if (!oldestBatchAt || batches.length === 0) return {status: "skip", reason: "no_pairable_window"};
 
   /* 结算基线：有游标且游标批仍在回看窗口内则从它继续；否则以最老可用批初始化
      （更早差分随快照保留策略不可恢复，诚实放弃）。 */
@@ -346,9 +365,10 @@ export function runPlanEstimateBackfill(
   let index = storedCursor
     ? batches.findIndex(batch => batch.capturedAt === storedCursor.capturedAt)
     : -1;
-  const firstRun = !hasAnySettlementCursor(db, input.targetId);
+  // 切窗或截断后第一批仅作基线，无法证明其已有用量未在旧窗口分摊。
+  const firstRun = !interruptedAt && !truncated && !hasAnySettlementCursor(db, input.targetId);
   if (index === -1) index = 0;
-  const fxUsdCny = readLatestUsdCnyRate(db);
+  let fxUsdCny: number | undefined;
 
   const updateStmt = db.prepare(`
     UPDATE usage_ledger SET
@@ -361,22 +381,34 @@ export function runPlanEstimateBackfill(
       plan_estimated_method = 'quota_delta'
     WHERE exchange_id = ? AND plan_estimated_status = 'unavailable'`);
 
+  /** 仅在当前连续观测段内找候选，不能把断点前的历史请求分给后续正差分。 */
+  const lowerBoundOf = (end: string, resetAt: string): string => {
+    const start = candidateLowerBound(end, resetAt, windowDays);
+    return interruptedAt && interruptedAt > start ? interruptedAt : start;
+  };
+
   /** 单次结算：构造配对 → 全量 pending 候选 → 事务外收集 UPDATE 载荷。
       段键（aggregate 匹配与 detail 冻结共用）= earlier/later 的展示周期。 */
   const settle = (
     earlier: PairedQuotaSnapshot,
     later: PairedQuotaSnapshot,
     budget: number,
+    residualPercent?: number,
   ): SettlementApply => {
-    const lowerBound = candidateLowerBound(later.capturedAt, later.resetAt, windowDays);
+    const lowerBound = lowerBoundOf(later.capturedAt, later.resetAt);
     const periodKey = `${earlier.capturedAt}\u0000${later.capturedAt}`;
-    const candidates = collectCandidates(db, input.targetId, lowerBound, later.capturedAt, budget + 1)
-      .filter(candidate => !claimedExchangeIds.has(candidate.exchangeId));
+    // 同轮先前认领的行仍在数据库中。给它们预留名额，过滤后仍保留一条截断哨兵。
+    const candidates = collectCandidates(
+      db, input.targetId, lowerBound, later.capturedAt, budget + claimedExchangeIds.size + 1,
+    ).filter(candidate => !claimedExchangeIds.has(candidate.exchangeId));
+    if (!candidates.length) {
+      return {applied: false, updatedRows: 0, deferredRows: 0, periodValueNano: 0, updates: []};
+    }
     /* 聚合按已提交状态读库；本运行内前序结算尚未提交，其行需从 pending 口径中
        剥离（他段行既不在本段分母、也不再重复排队；同段行——残差与残差中点
        共用段键——保留在分母，守恒语义不变）。 */
     const otherPeriodQueuedMarket = queuedUpdates
-      .filter(queued => queued.periodKey !== periodKey)
+      .filter(queued => queued.periodKey !== periodKey && queued.capturedAt >= lowerBound && queued.capturedAt < later.capturedAt)
       .reduce((sum, queued) => sum + queued.marketNano, 0);
     const marketTotalNano = Math.max(0, periodMarketAggregate(
       db, input.targetId, lowerBound, later.capturedAt, earlier.capturedAt, later.capturedAt,
@@ -384,7 +416,8 @@ export function runPlanEstimateBackfill(
     const allocation = computeQuotaDeltaAllocation({
       monthlyFee,
       feeCurrency,
-      fxUsdCny,
+      // 平坦期和人民币月费无需读取价格目录。美元只在确有市价候选时取一次汇率。
+      fxUsdCny: feeCurrency === "USD" ? (fxUsdCny ??= readLatestUsdCnyRate(db)) : 1,
       windowDays,
       earlier,
       later,
@@ -407,78 +440,7 @@ export function runPlanEstimateBackfill(
         currency: allocation.currency,
         fx: allocation.fx,
         nano: row.nano,
-        detailJson: buildQuotaDeltaDetail(allocation, row),
-        referenceCostNano: row.referenceCostNano,
-      })),
-    };
-  };
-
-  /** reset 残差中点结算（2026-10-09 A2）：合成 Δ = 0.5%×总额度 的配对复用分摊
-      机制，段键与残差结算一致（守恒聚合共用）；detail 重写为中点语义。
-      候选上界 = 旧窗口终点（base.resetAt）：最后一次轮询之后、窗口关闭之前的
-      行正是整数刻度看不见的零头；≥ 终点的行属新窗口（开仓/后续 tick 归属）。 */
-  const settleResidual = (
-    base: AggregatedSnapshotBatch,
-    lastOld: AggregatedSnapshotBatch,
-    budget: number,
-  ): SettlementApply => {
-    const total = lastOld.total > 0 ? lastOld.total : 100;
-    const midpointDelta = total * (RESET_RESIDUAL_MIDPOINT_PERCENT / 100);
-    const boundary = base.resetAt ?? lastOld.capturedAt;
-    const lowerBound = candidateLowerBound(boundary, base.resetAt, windowDays);
-    const periodKey = `${base.capturedAt}\u0000${boundary}`;
-    const candidates = collectCandidates(db, input.targetId, lowerBound, boundary, budget + 1)
-      .filter(candidate => !claimedExchangeIds.has(candidate.exchangeId));
-    if (!candidates.some(candidate => candidate.referenceCostNano > 0)) {
-      return {applied: false, updatedRows: 0, deferredRows: 0, periodValueNano: 0, updates: []};
-    }
-    const otherPeriodQueuedMarket = queuedUpdates
-      .filter(queued => queued.periodKey !== periodKey)
-      .reduce((sum, queued) => sum + queued.marketNano, 0);
-    const marketTotalNano = Math.max(0, periodMarketAggregate(
-      db, input.targetId, lowerBound, boundary, base.capturedAt, boundary,
-    ) - otherPeriodQueuedMarket);
-    const allocation = computeQuotaDeltaAllocation({
-      monthlyFee,
-      feeCurrency,
-      fxUsdCny,
-      windowDays,
-      earlier: {windowLabel: anchor, used: base.used, total, resetAt: lastOld.resetAt ?? "", capturedAt: base.capturedAt},
-      later: {windowLabel: anchor, used: base.used + midpointDelta, total, resetAt: lastOld.resetAt ?? "", capturedAt: boundary},
-      candidates,
-      maxRows: budget,
-      marketTotalNano,
-    });
-    if (allocation.status === "skip") {
-      return {applied: false, updatedRows: 0, deferredRows: 0, periodValueNano: 0, updates: []};
-    }
-    return {
-      applied: true,
-      updatedRows: 0,
-      deferredRows: allocation.deferredRows,
-      periodValueNano: allocation.periodValueNano,
-      updates: allocation.rows.map(row => ({
-        exchangeId: row.exchangeId,
-        capturedAt: row.capturedAt,
-        costCurrencyValue: row.nano / allocation.fx / 1e9,
-        currency: allocation.currency,
-        fx: allocation.fx,
-        nano: row.nano,
-        detailJson: JSON.stringify({
-          consumedBasis: "reset_residual",
-          monthlyFee,
-          currency: allocation.currency,
-          ...(allocation.currency === "USD" ? {fxUsdCny: allocation.fx} : {}),
-          windowLabel: anchor,
-          windowDays,
-          usedTo: lastOld.used,
-          total,
-          midpointPercent: RESET_RESIDUAL_MIDPOINT_PERCENT,
-          periodFrom: base.capturedAt,
-          periodTo: boundary,
-          requestCount: allocation.rows.length,
-          shareOfMarketCost: row.share,
-        }),
+        detailJson: buildQuotaDeltaDetail(allocation, row, residualPercent),
         referenceCostNano: row.referenceCostNano,
       })),
     };
@@ -495,7 +457,7 @@ export function runPlanEstimateBackfill(
      前序结算认领的行必须从后续结算的候选与分母中剥离（2026-10-09 修复：
      重复排队 + 跨段分母失真）。 */
   const claimedExchangeIds = new Set<string>();
-  const queuedUpdates: Array<{exchangeId: string; marketNano: number; periodKey: string}> = [];
+  const queuedUpdates: Array<{capturedAt: string; marketNano: number; periodKey: string}> = [];
 
   const record = (apply: SettlementApply, periodFrom: string, periodTo: string): boolean => {
     if (!apply.applied) return false;
@@ -503,7 +465,7 @@ export function runPlanEstimateBackfill(
     const periodKey = `${periodFrom}\u0000${periodTo}`;
     for (const row of apply.updates) {
       claimedExchangeIds.add(row.exchangeId);
-      queuedUpdates.push({exchangeId: row.exchangeId, marketNano: row.referenceCostNano, periodKey});
+      queuedUpdates.push({capturedAt: row.capturedAt, marketNano: row.referenceCostNano, periodKey});
     }
     totalUpdated += apply.updates.length;
     totalDeferred += apply.deferredRows;
@@ -514,12 +476,7 @@ export function runPlanEstimateBackfill(
     return true;
   };
 
-  const snapshotOf = (batch: AggregatedSnapshotBatch): PairedQuotaSnapshot => ({
-    windowLabel: anchor, used: batch.used, total: batch.total,
-    resetAt: batch.resetAt ?? "", capturedAt: batch.capturedAt,
-  });
-
-  /* 首次运行（或锚窗切换前从未结算过）且基线批已有消耗：开仓结算 0 → 基线用量，
+  /* 观测连续、未截断且从未有过游标，基线批已有消耗：开仓结算 0 → 基线用量，
      归属窗口起点以来的本地行。锚窗切换（旧窗口已有游标）不开仓，避免跨窗重复归属。
      开仓被行数预算截断时不落游标，下轮对剩余 pending 行重开同一段价值（总额守恒）。 */
   const baseBatch = batches[index]!;
@@ -529,7 +486,7 @@ export function runPlanEstimateBackfill(
     if (windowStart !== null) {
       const opening = settle(
         {windowLabel: anchor, used: 0, total: baseBatch.total, resetAt: baseBatch.resetAt, capturedAt: windowStart},
-        snapshotOf(baseBatch),
+        baseBatch,
         budget,
       );
       if (record(opening, windowStart, baseBatch.capturedAt) && opening.deferredRows > 0) {
@@ -545,60 +502,49 @@ export function runPlanEstimateBackfill(
     const next = batches[index + 1]!;
     if (base.resetAt && next.resetAt === base.resetAt) {
       if (next.used > base.used && next.total > 0) {
-        const apply = settle(snapshotOf(base), snapshotOf(next), budget);
+        const apply = settle(base, next, budget);
         const settled = record(apply, base.capturedAt, next.capturedAt);
         if (settled && apply.deferredRows > 0) break;
       }
       index += 1;
       continue;
     }
-    /* 周期切换：旧 reset 的最后一批闭残差（若有正差分）。 */
-    let lastOldIndex = index;
-    while (lastOldIndex + 1 < batches.length
-      && base.resetAt !== null
-      && batches[lastOldIndex + 1]!.resetAt === base.resetAt) {
-      lastOldIndex += 1;
-    }
-    const lastOld = batches[lastOldIndex]!;
-    if (lastOld.used > base.used && lastOld.total > 0) {
-      const residue = settle(snapshotOf(base), snapshotOf(lastOld), budget);
-      const settled = record(residue, base.capturedAt, lastOld.capturedAt);
-      if (settled && residue.deferredRows > 0) break;
-    }
+    // continuousQuotaHistory 已剔除断点和抖动。仅在下一批实际越过旧终点后闭窗。
+    if (Date.parse(next.capturedAt) < Date.parse(base.resetAt)) break;
     /* reset 残差中点（2026-10-09 A2 用户确认）：闭窗最后一段的消耗在整数刻度下
        ∈ [0, 1%)，刻度不可见；对闭窗范围内剩余 pending 行按 0.5%×窗口价值×市价
        份额补算（期望误差 ±0.5%×窗口价值，每周有界）。method 仍为 quota_delta、
        detail.consumedBasis=reset_residual——与残差共用段键，聚合守恒机制不变。 */
-    if (budget > 0) {
-      const residual = settleResidual(base, lastOld, budget);
-      if (record(residual, base.capturedAt, base.resetAt ?? lastOld.capturedAt) && residual.deferredRows > 0) break;
-    }
+    const residual = settle(base, {
+      ...base,
+      used: base.used + base.total * (RESET_RESIDUAL_MIDPOINT_PERCENT / 100),
+      capturedAt: base.resetAt,
+    }, budget, RESET_RESIDUAL_MIDPOINT_PERCENT);
+    if (record(residual, base.capturedAt, base.resetAt) && budget === 0) break;
     /* 新周期开仓：第一批的已有消耗归属窗口起点以来的本地行。开仓截断时游标停在
        base（旧基线），下轮残差零差分直接推进到过渡、对剩余行重开同一段价值。 */
-    const firstNewIndex = lastOldIndex + 1;
-    if (firstNewIndex >= batches.length) break;
-    const firstNew = batches[firstNewIndex]!;
-    if (firstNew.used > 0 && firstNew.total > 0 && firstNew.resetAt) {
-      const newWindowStart = windowStartIso(firstNew.resetAt, windowDays);
+    if (next.used > 0) {
+      const newWindowStart = windowStartIso(next.resetAt, windowDays);
       if (newWindowStart !== null) {
         const opening = settle(
-          {windowLabel: anchor, used: 0, total: firstNew.total, resetAt: firstNew.resetAt, capturedAt: newWindowStart},
-          snapshotOf(firstNew),
+          {...next, used: 0, capturedAt: newWindowStart},
+          next,
           budget,
         );
-        if (record(opening, newWindowStart, firstNew.capturedAt) && opening.deferredRows > 0) break;
+        if (record(opening, newWindowStart, next.capturedAt) && opening.deferredRows > 0) break;
       }
     }
-    index = firstNewIndex;
+    index += 1;
   }
 
   /* A1 比率兜底（2026-10-09 用户确认）：早于最老快照批的 pending 行结构上无法
      差分归属（pre-sync 历史行、开仓后迟到行等），按该目标已结算行（任意 method，
      排除兜底行自身防自增强）的 估算÷市价 比率一次性补算。证据门槛防新目标小样本
      瞎算；不足则继续等待（正常使用数小时内积累够）。主循环零结算时仍可独立运行。 */
-  const oldestBatchAt = batches[0]!.capturedAt;
   const runRatioFallbackPass = (): number => {
-    const candidates = collectRatioFallbackCandidates(db, input.targetId, lookbackStartIso, oldestBatchAt, maxRows)
+    // 真实的首次同步以所有窗口的原始批次为准，截断、换窗均不能制造新的“同步前”历史。
+    if (truncated || budget === 0) return 0;
+    const candidates = collectRatioFallbackCandidates(db, input.targetId, lookbackStartIso, oldestBatchAt, budget)
       .filter(row => row.referenceCostNano > 0);
     if (candidates.length === 0) return 0;
     const evidence = readEstimateRatioEvidence(db, input.targetId);

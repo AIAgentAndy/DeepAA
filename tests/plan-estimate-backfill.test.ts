@@ -4,6 +4,12 @@ import {mkdir, mkdtemp, rm, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {migrateDeepaaDatabase} from "../src/lib/db/schema.js";
+import {createRollupRepository} from "../src/lib/analytics/rollup-repository.js";
+import {loadAnalyticsDashboard} from "../src/lib/db/analytics-queries.js";
+import {loadTokenPricingState} from "../src/lib/token-pricing.js";
+import {loadPlanQuotaWindows, resolvePlanQuotaTotal} from "../src/lib/db/plan-real-cost.js";
+import {SyncService} from "../src/lib/sync-engine/service.js";
+import {ProxyConfigStore} from "../src/proxy-config.js";
 import {runPlanEstimateBackfill, MAX_PLAN_ESTIMATE_BACKFILL_ROWS, PLAN_ESTIMATE_BACKFILL_LOOKBACK_MS} from "../src/lib/plan-estimate/backfill.js";
 
 const tempDirs: string[] = [];
@@ -115,6 +121,167 @@ function readCursor(db: DeepaaDatabase): {baseline_captured_at: string; baseline
 }
 
 describe("额度差分估算回填（编排层集成）", () => {
+  const subscription = {
+    targetId: "target-sub", providerType: "openai-subscription", monthlyFee: 1200, feeCurrency: "CNY",
+  } as const;
+
+  /** 用独立的请求时刻和市价构造待补行，避免把线上请求标识带入测试。 */
+  function pending(db: DeepaaDatabase, exchangeId: string, capturedAt: string, price = 1) {
+    seedLedgerRow(db, {
+      exchangeId, capturedAt, billingChannel: "subscription",
+      planEstimatedStatus: "unavailable", referenceCostNano: price * 1e9,
+    });
+  }
+
+  test("从 5h、30d 切换到周窗，概览、详情、入账和定时复跑只使用最新批次，保留历史记录", async () => {
+    const db = makeDb();
+    const targetId = subscription.targetId;
+    const root = await mkdtemp(join(tmpdir(), "quota-sweep-"));
+    tempDirs.push(root);
+    const configStore = new ProxyConfigStore({configPath: join(root, "proxy-config.json")});
+    await configStore.init();
+    await configStore.updateConfig({targets: [{
+      id: targetId, name: "订阅测试", enabled: true, presetId: subscription.providerType,
+      billingChannel: "subscription", openaiUrl: "https://chatgpt.com/backend-api/codex",
+      supportedModels: ["gpt-5.6"], pricing: {planMonthlyFee: 1200, settlementCurrency: "CNY"},
+    }]});
+    const service = new SyncService({db, configStore});
+    const latest = "2026-09-29T10:00:00.000Z";
+    service.store.upsertPlanSyncConfig({
+      id: "fixture", targetId, providerType: subscription.providerType, status: "ok",
+      lastSyncAt: latest, lastSyncError: null, nextSyncAt: null, syncIntervalMinutes: 5,
+      accessKeyRef: null, secretKeyRef: null, credentialId: null,
+      consecutiveAutoFailures: 0, consecutiveFailureKind: null,
+    });
+    seedSnapshot(db, "2026-09-10T10:00:00.000Z", 0, "2026-09-10T15:00:00.000Z", "5h");
+    seedSnapshot(db, "2026-09-27T10:00:00.000Z", 0, "2026-10-27T10:00:00.000Z", "30d");
+    const reset = "2026-10-06T08:00:00.000Z";
+    seedSnapshot(db, "2026-09-29T08:10:00.000Z", 0, reset);
+    seedSnapshot(db, latest, 5, reset);
+    db.prepare("UPDATE plan_quota_snapshots SET provider_type = ?").run(subscription.providerType);
+    db.exec(`INSERT INTO plan_estimate_settlements VALUES
+      ('target-sub','30d','2026-09-27T10:00:00.000Z',0,100,'2026-10-27T10:00:00.000Z','2026-09-27T10:00:00.000Z')`);
+    pending(db, "week", "2026-09-29T09:00:00.000Z");
+    pending(db, "post-tick", "2026-09-29T10:05:00.000Z");
+    db.exec("UPDATE usage_ledger SET result_class='success', request_kind='model', agent_name='codex', model='gpt-5.6'");
+    const overview = await service.overview([targetId]);
+    expect(overview.targets[0]?.plan).toMatchObject({windowLabel: "weekly", used: 5, windowCount: 1});
+    const status = await service.status(targetId);
+    expect(status.plan.quota).toMatchObject({candidateCount: 1, processedCount: 1, limited: false,
+      items: [{windowLabel: "weekly", capturedAt: latest}]});
+    expect(resolvePlanQuotaTotal(loadPlanQuotaWindows(db).get(targetId), 7)?.windowLabel).toBe("weekly");
+    await service.runPlanEstimateBackfillSweep();
+    await service.runPlanEstimateBackfillSweep();
+    expect(readLedger(db, "week").plan_estimated_cost_nano).toBe(14e9);
+    expect(readLedger(db, "post-tick").plan_estimated_status).toBe("unavailable");
+    const start = "2026-09-29T09:00:00.000Z";
+    const end = "2026-09-29T11:00:00.000Z";
+    const rollup = createRollupRepository(db);
+    await rollup.rebuildBucket(start);
+    await rollup.rebuildBucket(latest);
+    const dashboard = await loadAnalyticsDashboard(db, {
+      start, end, granularity: "hour", bucketStep: 1, bucketCount: 2, timezone: "UTC",
+    });
+    expect(dashboard.summary).toMatchObject({planRealCostNano: 14e9, planEstimatedPendingCount: 1});
+    const prices = await loadTokenPricingState(new URLSearchParams({start, end, target: targetId, limit: "5"}), {db});
+    expect(prices.summary).toMatchObject({planRealCost: 14, planEstimatedPendingCount: 1});
+    expect(db.prepare("SELECT COUNT(*) AS n FROM plan_quota_snapshots").get()).toEqual({n: 4});
+    db.close();
+  });
+
+  test("未到期的重置时间持续滑动再稳定，不提前结算残差，也不回放前一段已失效的周用量", () => {
+    const db = makeDb();
+    const yesterday = "2026-10-05T08:00:00.000Z";
+    seedSnapshot(db, "2026-09-28T08:10:00.000Z", 0, yesterday);
+    seedSnapshot(db, "2026-09-28T10:00:00.000Z", 1, yesterday);
+    pending(db, "previous", "2026-09-28T09:00:00.000Z");
+    seedLedgerRow(db, {
+      exchangeId: "frozen", capturedAt: "2026-09-28T09:05:00.000Z", billingChannel: "subscription",
+      planEstimatedStatus: "estimated", planEstimatedMethod: "quota_delta", planEstimatedCostNano: 123,
+    });
+    const frozen = readLedger(db, "frozen");
+    seedSnapshot(db, "2026-09-29T07:50:00.000Z", 0, "2026-10-06T07:50:00.000Z");
+    seedSnapshot(db, "2026-09-29T07:55:00.000Z", 0, "2026-10-06T07:55:00.000Z");
+    const reset = "2026-10-06T08:00:00.000Z";
+    const jitter = "2026-10-06T08:00:01.000Z";
+    seedSnapshot(db, "2026-09-29T08:05:00.000Z", 0, reset);
+    seedSnapshot(db, "2026-09-29T08:15:00.000Z", 1, jitter);
+    seedSnapshot(db, "2026-09-29T08:20:00.000Z", 1, reset);
+    pending(db, "first", "2026-09-29T08:10:00.000Z");
+    pending(db, "tail", "2026-09-29T08:16:00.000Z");
+    expect(runPlanEstimateBackfill(db, subscription)).toMatchObject({
+      status: "estimated", updatedRows: 1, periodValueNano: 2.8e9,
+    });
+    expect(readLedger(db, "first").plan_estimated_cost_nano).toBe(2.8e9);
+    expect(readLedger(db, "tail").plan_estimated_status).toBe("unavailable");
+    expect(runPlanEstimateBackfill(db, subscription).status).toBe("skip");
+    seedSnapshot(db, "2026-09-29T08:25:00.000Z", 2, jitter);
+    expect(runPlanEstimateBackfill(db, subscription)).toMatchObject({updatedRows: 1});
+    expect(readLedger(db, "tail").plan_estimated_cost_nano).toBe(2.8e9);
+    expect(readLedger(db, "previous").plan_estimated_status).toBe("unavailable");
+    expect(readLedger(db, "frozen")).toEqual(frozen);
+    db.close();
+  });
+
+  test("同一周用量未变，重置时间相差一秒，不开新周期、不补 0.5%", () => {
+    const db = makeDb();
+    seedSnapshot(db, "2026-09-29T08:10:00.000Z", 5, "2026-10-06T08:00:00.000Z");
+    pending(db, "tail", "2026-09-29T08:11:00.000Z");
+    seedSnapshot(db, "2026-09-29T08:15:00.000Z", 5, "2026-10-06T08:00:01.000Z");
+    expect(runPlanEstimateBackfill(db, subscription).status).toBe("skip");
+    expect(readLedger(db, "tail").plan_estimated_status).toBe("unavailable");
+    db.close();
+  });
+
+  test("旧终点还没到时收到未来周期或缺少边界的快照，都不能补算残差或开仓", () => {
+    const db = makeDb();
+    pending(db, "tail", "2026-09-28T09:00:00.000Z");
+    expect(runPlanEstimateBackfill(db, subscription).status).toBe("skip");
+    seedSnapshot(db, "2026-09-28T08:00:00.000Z", 40, "2026-10-05T00:00:00.000Z");
+    seedSnapshot(db, "2026-09-28T20:00:00.000Z", 3, "2026-10-12T00:00:00.000Z");
+    expect(runPlanEstimateBackfill(db, subscription).status).toBe("skip");
+    seedSnapshot(db, "2026-09-28T20:05:00.000Z", 4, null);
+    expect(runPlanEstimateBackfill(db, subscription).status).toBe("skip");
+    expect(readLedger(db, "tail").plan_estimated_status).toBe("unavailable");
+    expect(readCursor(db)).toBeUndefined();
+    db.close();
+  });
+
+  test("同轮两个刻度共用三行预算，第二段截断后按原分母续算，跨轮总值守恒", () => {
+    const db = makeDb();
+    const reset = "2026-10-05T00:00:00.000Z";
+    seedSnapshot(db, "2026-09-28T08:00:00.000Z", 0, reset);
+    seedSnapshot(db, "2026-09-28T09:00:00.000Z", 1, reset);
+    seedSnapshot(db, "2026-09-28T10:00:00.000Z", 2, reset);
+    pending(db, "a", "2026-09-28T08:10:00.000Z");
+    pending(db, "b", "2026-09-28T08:20:00.000Z");
+    pending(db, "c", "2026-09-28T09:10:00.000Z");
+    pending(db, "d", "2026-09-28T09:20:00.000Z", 3);
+    const input = {...subscription, maxRows: 3};
+    expect(runPlanEstimateBackfill(db, {...input, maxRows: -1})).toEqual({status: "skip", reason: "invalid_row_budget"});
+    expect(runPlanEstimateBackfill(db, input)).toMatchObject({updatedRows: 3, deferredRows: 1});
+    expect(readCursor(db)?.baseline_used).toBe(1);
+    expect(runPlanEstimateBackfill(db, input)).toMatchObject({updatedRows: 1, deferredRows: 0});
+    expect(["a", "b", "c", "d"].map(id => readLedger(db, id).plan_estimated_cost_nano))
+      .toEqual([1.4e9, 1.4e9, 0.7e9, 2.1e9]);
+    expect(readCursor(db)?.baseline_used).toBe(2);
+    expect(runPlanEstimateBackfill(db, input).status).toBe("short_circuit");
+    db.close();
+  });
+
+  test("回看范围内超过 4320 批时仍处理最新周刻度，截断不触发开仓或比率兜底", () => {
+    const db = makeDb();
+    db.exec(`WITH RECURSIVE ticks(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ticks WHERE n < 4321)
+      INSERT INTO plan_quota_snapshots(target_id,provider_type,window_label,used,total,unit,reset_at,captured_at)
+      SELECT 'target-sub','openai-subscription','weekly',8,100,'percent','2026-10-05T00:00:00.000Z',
+        strftime('%Y-%m-%dT%H:%M:%fZ','2026-09-28', '+' || n || ' minutes') FROM ticks`);
+    pending(db, "tail", "2026-10-01T00:02:00.000Z");
+    seedSnapshot(db, "2026-10-01T00:05:00.000Z", 9, "2026-10-05T00:00:00.000Z");
+    expect(runPlanEstimateBackfill(db, subscription)).toMatchObject({updatedRows: 1, periodValueNano: 2.8e9});
+    expect(readCursor(db)?.baseline_used).toBe(9);
+    db.close();
+  });
+
   test("端到端：两张周窗快照差分 → 补写 blocked 行 + 脏桶标记 + 结算游标落库；公式行与 payg 行不被触碰", () => {
     const db = makeDb();
     seedLedgerRow(db, {
@@ -471,7 +638,8 @@ describe("额度差分估算回填（编排层集成）", () => {
       planEstimatedStatus: "unavailable", referenceCostNano: 1_000_000_000,
     });
     seedSnapshot(db, "2026-09-28T08:00:00.000Z", 40, "2026-10-05T00:00:00.000Z");
-    seedSnapshot(db, "2026-09-28T20:00:00.000Z", 3, "2026-10-12T00:00:00.000Z");
+    // 下周的首批观测必须真的跨过旧周期终点，提前返回未来周期属于无效证据。
+    seedSnapshot(db, "2026-10-05T02:00:00.000Z", 3, "2026-10-12T00:00:00.000Z");
     /* 月费缺失门禁在结算前生效（结算后无 pending 会先短路）。 */
     expect(runPlanEstimateBackfill(db, {
       targetId: "target-sub", providerType: "anthropic-subscription",

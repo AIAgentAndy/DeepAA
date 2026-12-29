@@ -59,6 +59,7 @@ import {resolveOfficialPresetForTarget} from "@/lib/provider-preset-capabilities
 import {firstAgentDefaultCredentialId} from "@/lib/proxy-management-domain";
 import {derivePresetCurrency} from "@/lib/provider-presets";
 import {runPlanEstimateBackfill} from "@/lib/plan-estimate/backfill";
+import {latestPlanQuotaBatch} from "@/lib/db/active-plan-quota";
 import {loadProviderCatalog} from "@/lib/provider-catalog/cache";
 import {matchPlanTierMonthlyFee, resolvePlanTierFee} from "@/lib/provider-catalog/plan-tiers";
 import type {ProviderCatalog} from "@/lib/provider-catalog/types";
@@ -849,11 +850,8 @@ export class SyncService {
       try {
         const target = findProxyTarget(config, targetId);
         if (!target || !target.enabled) continue;
-        const providerRow = this.db.prepare(`
-          SELECT provider_type FROM plan_quota_snapshots
-          WHERE target_id = ? ORDER BY captured_at DESC LIMIT 1`).get(targetId) as
-          {provider_type: string} | undefined;
-        if (!providerRow?.provider_type) continue;
+        const batch = latestPlanQuotaBatch(this.db, {targetId});
+        if (!batch?.providerType) continue;
         const monthlyFee = target.pricing?.planMonthlyFee;
         if (monthlyFee === undefined || !Number.isFinite(monthlyFee) || monthlyFee < 0) continue;
         const feeCurrency = target.pricing?.settlementCurrency === "USD"
@@ -862,7 +860,7 @@ export class SyncService {
           : derivePresetCurrency(resolveOfficialPresetForTarget(target));
         const outcome = runPlanEstimateBackfill(this.db, {
           targetId,
-          providerType: providerRow.provider_type,
+          providerType: batch.providerType,
           monthlyFee,
           feeCurrency,
         });
@@ -1457,7 +1455,9 @@ export class SyncService {
       const balance = account ? this.store.latestBalance(targetId) : undefined;
       const planConfig = this.store.getPlanSyncConfig(targetId);
       const quota = planConfig
-        ? this.store.latestPlanQuotas(targetId, {limit: OVERVIEW_PLAN_WINDOW_LIMIT})
+        ? this.store.latestPlanQuotas(targetId, {
+            credentialId: planConfig.credentialId, limit: OVERVIEW_PLAN_WINDOW_LIMIT,
+          })
         : undefined;
       const primaryQuota = pickPrimaryPlanQuotaWindow(quota?.items ?? []);
       const rateUnconfirmed = rateUnconfirmedCredentials(

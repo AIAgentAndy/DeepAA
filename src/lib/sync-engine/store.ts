@@ -1,4 +1,5 @@
 import type {DeepaaDatabase} from "@/lib/db/sqlite-driver";
+import {latestPlanQuotaBatch} from "@/lib/db/active-plan-quota";
 
 export interface ConsoleAccountRow {
   id: string;
@@ -553,16 +554,18 @@ export class SyncStore {
     `).get(targetId, credentialId, windowLabel) as PlanQuotaSnapshotRow | undefined;
   }
 
-  /** 每个套餐时间窗只返回最近一条，窗口数量和读取量均受 limit 约束。 */
+  /** 先限定最新非空同步批次，再按密钥、套餐族和时间窗去重，避免混入停更的历史窗口。 */
   latestPlanQuotas(
     targetId: string,
     options: {credentialId?: string | null; limit?: number} = {},
   ): BoundedSyncRows<PlanQuotaSnapshotRow> {
     const safeLimit = boundedLimit(options.limit ?? 20);
+    const batch = latestPlanQuotaBatch(this.db, {targetId, credentialId: options.credentialId});
+    if (!batch) return {items: [], candidateCount: 0, processedCount: 0, limited: false};
     const credentialFilter = options.credentialId === undefined
       ? ""
       : "AND credential_id IS @credentialId";
-    const params = {targetId, credentialId: options.credentialId ?? null};
+    const params = {targetId, capturedAt: batch.capturedAt, credentialId: options.credentialId ?? null};
     // 单趟窗口查询：外层 COUNT(*) OVER () 在 rowNumber=1 过滤后、LIMIT 截断前求值，
     // candidateCount 与旧「计数 + 取行」双扫语义一致（分区总数，可大于 limit）。
     // 窗口排序成本只付一次——此前计数与取行各跑一遍完整窗口扫描。
@@ -575,7 +578,7 @@ export class SyncStore {
             ORDER BY captured_at DESC, id DESC
           ) AS rowNumber
         FROM plan_quota_snapshots
-        WHERE target_id = @targetId ${credentialFilter}
+        WHERE target_id = @targetId AND captured_at = @capturedAt ${credentialFilter}
       )
       WHERE rowNumber = 1
       ORDER BY captured_at DESC,

@@ -87,15 +87,68 @@ export type QuotaDeltaAllocation =
       deferredRows: number;
     };
 
-/** 配对校验：同窗口、同 reset_at（非空）、时间序严格递增。跨周期（重置）绝不配对。 */
+/** 上游以整秒表示重置时刻，观测偶有秒级往返偏移，不能因此多结算一轮。 */
+const RESET_TOLERANCE_MS = 5_000;
+
+/** 同一窗口、重置时刻在容差内、观测严格递增才可计算差分。 */
 export function canPairQuotaSnapshots(
   earlier: {windowLabel: string; resetAt: string | null | undefined},
   later: {windowLabel: string; resetAt: string | null | undefined; capturedAt: string},
   earlierCapturedAt: string,
 ): boolean {
   if (earlier.windowLabel !== later.windowLabel) return false;
-  if (!later.resetAt || earlier.resetAt !== later.resetAt) return false;
-  return earlierCapturedAt < later.capturedAt;
+  if (!earlier.resetAt || !later.resetAt || earlierCapturedAt >= later.capturedAt) return false;
+  return Math.abs(Date.parse(earlier.resetAt) - Date.parse(later.resetAt)) <= RESET_TOLERANCE_MS;
+}
+
+/** 单个同步批次。缺少锚窗或该批有更长窗口时用空值隔开两段历史。 */
+export interface QuotaBatch {
+  capturedAt: string;
+  used: number | null;
+  total: number | null;
+  resetAt: string | null;
+}
+
+/**
+ * 仅保留最新连续的一段证据。用本周期首批的重置时刻吸收小幅抖动，避免逐批漂移。
+ * 下批观测已跨过旧终点且属于不重叠的新窗口，才允许闭旧窗和开新窗。
+ * 其余变化（停用、提前改期、闲置时终点滑动）只重建基线，不虚构已耗百分比。
+ */
+export function continuousQuotaHistory(
+  rows: readonly QuotaBatch[], windowLabel: string, windowDays: number,
+) {
+  const duration = windowDays * 86_400_000;
+  const batches: PairedQuotaSnapshot[] = [];
+  let interruptedAt: string | undefined;
+  for (const row of rows) {
+    const {used, total, capturedAt, resetAt} = row;
+    const observed = Date.parse(capturedAt);
+    const end = resetAt ? Date.parse(resetAt) : NaN;
+    if (!resetAt || !(end > observed && end - duration <= observed + RESET_TOLERANCE_MS)
+      || used === null || used < 0 || total === null || !(total > 0)) {
+      batches.length = 0;
+      interruptedAt = capturedAt;
+      continue;
+    }
+    const next = {windowLabel, used, total, capturedAt, resetAt};
+    const previous = batches.at(-1);
+    if (previous) {
+      const oldEnd = Date.parse(previous.resetAt);
+      if (canPairQuotaSnapshots(previous, next, previous.capturedAt)) {
+        next.resetAt = previous.resetAt;
+      } else if (observed >= oldEnd && end - duration >= oldEnd - RESET_TOLERANCE_MS) {
+        // 相邻周期的边界也可能相差一两秒，统一到旧终点，消除重复或遗漏区间。
+        if (Math.abs(end - duration - oldEnd) <= RESET_TOLERANCE_MS) {
+          next.resetAt = new Date(oldEnd + duration).toISOString();
+        }
+      } else {
+        batches.length = 0;
+        interruptedAt = previous.capturedAt;
+      }
+    }
+    batches.push(next);
+  }
+  return {batches, interruptedAt};
 }
 
 export function computeQuotaDeltaAllocation(input: QuotaDeltaAllocationInput): QuotaDeltaAllocation {
@@ -151,18 +204,24 @@ export function computeQuotaDeltaAllocation(input: QuotaDeltaAllocationInput): Q
   };
 }
 
-/** quota_delta 行的入账 detail JSON（浮窗据此还原差分依据）。 */
-export function buildQuotaDeltaDetail(allocation: Extract<QuotaDeltaAllocation, {status: "estimated"}>, row: QuotaDeltaRowAllocation): string {
+/** 普通差分和闭窗残差共用份额及段键，但残差只能展示末次观测和假设的中点。 */
+export function buildQuotaDeltaDetail(
+  allocation: Extract<QuotaDeltaAllocation, {status: "estimated"}>,
+  row: QuotaDeltaRowAllocation,
+  residualPercent?: number,
+): string {
   return JSON.stringify({
-    consumedBasis: "quota_delta",
+    ...(residualPercent === undefined ? {
+      consumedBasis: "quota_delta", usedFrom: allocation.usedFrom, usedTo: allocation.usedTo,
+      deltaUsed: allocation.deltaUsed,
+    } : {
+      consumedBasis: "reset_residual", usedTo: allocation.usedFrom, midpointPercent: residualPercent,
+    }),
     monthlyFee: allocation.monthlyFee,
     currency: allocation.currency,
     windowLabel: allocation.windowLabel,
     windowDays: allocation.windowDays,
-    usedFrom: allocation.usedFrom,
-    usedTo: allocation.usedTo,
     total: allocation.total,
-    deltaUsed: allocation.deltaUsed,
     periodFrom: allocation.periodFrom,
     periodTo: allocation.periodTo,
     requestCount: allocation.rows.length,
