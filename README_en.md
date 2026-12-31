@@ -4,7 +4,7 @@
 
 DeepAA (Deep Agent Analytics) is a free, open source **AI agent gateway and observability tool** that runs locally. It brings model providers, models, API keys, and agent configuration into one place, traces calls between agents and models, and connects usage, costs, and calculation details to individual requests. It also inventories the skills, MCP servers, and tools each agent has locally, so capabilities can be compared and synced across agents. Configurable model failover helps reduce disruptions caused by model or service failures.
 
-[Website & product preview](https://deepaa.dev/en-US) · [Installation & setup](https://deepaa.dev/en-US/docs) · [中文文档](./README.md) · [MIT license](./LICENSE)
+[Website & product preview](https://deepaa.dev/en-US) · [Installation & setup](https://deepaa.dev/en-US/docs) · [Changelog (Chinese)](https://github.com/AIAgentAndy/DeepAA/blob/main/CHANGELOG.md) · [中文文档](./README.md) · [MIT license](./LICENSE)
 
 > 🔒 **This tool runs entirely on your machine and never uploads anything to the cloud — your data is known only to you. Install and use it with confidence!**
 
@@ -27,7 +27,9 @@ When you use multiple agents, models, and providers, you need to know how to man
 | **Provider status and rule updates** | View balances and remaining plan quotas for supported providers, and learn about new models and changes to prices, plans, promotions, and capabilities in the published catalog. |
 | **Model failover** | Configure an ordered chain of backup models. When the required conditions are met and no response content has been returned yet, switch to an available model to reduce coding disruptions from model or service failures. |
 
-Five coding agents are currently integrated: **Codex, Claude Code, OpenCode, DeepSeek Harness, and ZCode**. Connect official model services, plans, subscriptions, aggregators, and custom relay providers. Available combinations depend on protocols, model capabilities, and agent support.
+DeepAA includes integrations for **Codex, Claude Code, OpenCode, DeepSeek Harness, and ZCode**. You can also connect third-party tools and your own applications as **custom agents**. Choose which providers, models, and protocols each agent can use, then trace calls, token usage, and costs by session.
+
+Custom agents need a configurable base URL, API key, and model ID. They must support OpenAI Responses, Chat Completions, or Anthropic Messages. They can use pay-as-you-go providers and plans with a provider API key. Subscription login passthrough is available only for compatible built-in agents.
 
 For plans and subscriptions, the estimated cost of each request strictly follows the provider's credit conversion formula. If no explicit credit conversion formula is available, costs are estimated proportionally using usage over the plan's quota window. Supported relays can reconcile bills and apply adjustments. DeepAA itself is free; model services charge according to their providers' billing rules.
 
@@ -130,21 +132,27 @@ deepaa service install # Register system services: auto-start at login + crash r
 
 For source installations, start with `pnpm start`. For auto-start at login and other startup options, see the [official documentation](https://deepaa.dev/en-US/docs).
 
-## Two Steps to Set Up and Start Observing
+## Connect an Agent and Trace Calls
 
 Have your agent client ready, along with a provider API key or the corresponding subscription login.
 
-### Step 1: Add a Provider and Connect Your Agent
+### Configure a Provider
 
-Open **Provider management** in the console and follow the setup prompts:
+Open **Provider management** in the console. Select an official preset for providers such as DeepSeek or OpenAI. For a relay, choose a non-official preset and enter its upstream URL. Add models and a provider API key under **Keys and models**. For a supported subscription, follow the sign-in prompts.
 
-- **Add a provider**: choose an official preset for model providers such as DeepSeek or OpenAI. For relays and other services, choose a non-official preset and enter the upstream URL.
-- **Configure models and credentials**: select models and enter an API key. For subscriptions, simply use the official login as prompted.
-- **Connect your agent**: select the agent you want to use and confirm the connection.
+### Connect a Built-in Agent
 
-### Step 2: Launch Your Agent and Start Working
+Select a preset under the provider's **Agent access** tab and confirm. Click the agent on the dashboard to choose a project directory, provider, model, and launch method. You can also start a configured client yourself.
 
-Click the agent you want to use on the dashboard. In the quick launch dialog, select a project directory and the required provider, model, or launch method. You can also manually launch an agent that is already configured. For subscriptions, follow the interface prompts to use the corresponding official login or official mode.
+### Connect a Custom Agent
+
+1. In **Provider management**, choose **Connect agent** → **Add custom agent**. Enter a name and a permanent ID, then select the protocols your client uses.
+2. Link one or more providers. For each provider, choose the allowed models and protocols, a default model, and a default provider key. Save the **DeepAA API Key** when it appears. It is shown only once and works across all providers you authorize for this agent.
+3. Copy the base URL for your protocol, the full model ID, and the DeepAA API Key from **Connection settings** into your client. **Check connection** verifies local authentication and the list of authorized models. Sending a model request may incur provider charges.
+
+Start the custom agent in your own client. To group requests in one session, reuse the same `X-DeepAA-Session-Id` header. Without a session identifier, each request appears separately. See the [custom agent guide and code examples (Chinese)](https://github.com/AIAgentAndy/DeepAA/blob/main/docs/自研Agent网关接入指南.md).
+
+### Inspect Calls
 
 Then start a normal conversation in your agent (select a DeepAA gateway model). DeepAA automatically records and analyzes calls within the connected scope. Open `http://127.0.0.1:3210` whenever you want to inspect them:
 

@@ -4,7 +4,7 @@
 
 DeepAA（Deep Agent Analytics）是开源免费、本地运行的 **AI Agent 网关与可观测分析工具**。它统一管理模型供应商、模型、密钥与 Agent 配置，追踪 Agent 与模型之间的调用链路，把用量、费用和计算依据关联到具体请求；盘点各 Agent 本机的 Skills、MCP 服务与工具等能力，支持跨 Agent 对比与同步；支持配置模型故障转移，降低模型或通道异常对工作会话的影响。
 
-[官网与产品预览](https://deepaa.dev/zh-CN) · [安装与接入指南](https://deepaa.dev/zh-CN/docs) · [English](./README_en.md) · [MIT 许可证](./LICENSE)
+[官网与产品预览](https://deepaa.dev/zh-CN) · [安装与接入指南](https://deepaa.dev/zh-CN/docs) · [更新日志](https://github.com/AIAgentAndy/DeepAA/blob/main/CHANGELOG.md) · [English](./README_en.md) · [MIT 许可证](./LICENSE)
 
 > 🔒 **咱们这个工具纯本地运行，绝不上传云端，你的数据只有你自己知道，可放心安装使用！**
 
@@ -27,7 +27,9 @@ DeepAA（Deep Agent Analytics）是开源免费、本地运行的 **AI Agent 网
 | **供应商状态与规则更新** | 查看支持的供应商余额与套餐余量，了解已发布目录中的新模型，以及价格、套餐、活动与能力规则变更。 |
 | **模型级故障转移** | 为模型配置有序备份链，在符合条件且尚未返回响应内容时切换可用模型，降低模型或通道异常对编码工作的影响。 |
 
-当前已集成 **Codex、Claude Code、OpenCode、DeepSeek Harness、ZCode** 五种编码 Agent。可接入官方模型服务、套餐与订阅，以及聚合服务和自定义中转站；可用组合取决于协议、模型能力和 Agent 支持范围。
+DeepAA 内置 **Codex、Claude Code、OpenCode、DeepSeek Harness、ZCode** 五种编码 Agent 的适配。也可以把第三方工具或自研应用接入为**自定义 Agent**，为每个 Agent 分别授权供应商、模型和协议，并按会话追踪调用、Token 用量与费用。
+
+自定义 Agent 需要能设置 Base URL、API Key 和模型 ID，支持 OpenAI Responses、Chat Completions 或 Anthropic Messages 中的任一种协议。可使用普通 API Key 接入按量或套餐供应商。订阅登录透传仅适用于支持该功能的预设 Agent。
 
 套餐与订阅的逐请求成本按照各供应商的积分折算公式严格估算（无明确积分折算公式的，使用套餐窗口周期用量按比例估算），支持的中转站可核对账单并补差。DeepAA 本身免费，模型服务按供应商规则计费。
 
@@ -130,21 +132,27 @@ deepaa service install # 注册系统服务——开机自启 + 崩溃自动恢�
 
 源码安装的使用 `pnpm start` 启动。登录自启等更多运行方式见[官网文档](https://deepaa.dev/zh-CN/docs)。
 
-## 启动后两步完成配置开始观测
+## 接入 Agent 并开始观测
 
 请先准备好你要使用的 Agent 客户端，以及供应商 API 密钥或相应的订阅登录态。
 
-### 第一步：添加供应商并接入 Agent
+### 配置供应商
 
-打开控制台的「供应商管理」，按照指引完成：
+在控制台打开「供应商管理」。使用 DeepSeek、OpenAI 等官方服务时选择官方预设，使用中转站时选择非官方预设并填写上游地址。在「密钥与模型」中添加模型和供应商 API Key，使用订阅的预设 Agent 可按提示登录。
 
-- **添加供应商**：DeepSeek、Openai等官方模型商选择官方预设；中转站等选择非官方预设并填写上游地址。
-- **配置模型与凭据**：选择模型，录入 API 密钥；订阅通道按提示使用官方登录态即可。
-- **接入 Agent**：选择要使用的 Agent，确认接入。
+### 接入预设 Agent
 
-### 第二步：启动 Agent，开始工作
+在供应商的「Agent 接入」中选择预设并确认。点击仪表盘上的 Agent 即可选择项目目录、供应商、模型和启动方式，也可以自行启动已配置的客户端。
 
-在仪表盘点击要使用的 Agent，通过快捷启动弹窗选择项目目录及所需供应商、模型或启动方式；也可以自行启动已完成配置的 Agent。订阅服务按界面提示使用对应的官方登录或官方模式。
+### 接入自定义 Agent
+
+1. 在「供应商管理」顶部点击「接入 Agent」→「新增自定义 Agent」，填写名称和固定 ID，选择客户端使用的协议。
+2. 关联一个或多个供应商，分别选择允许访问的模型、协议、默认模型和默认密钥。保存后妥善保管仅显示一次的 **DeepAA API Key**。同一个 Agent 访问已授权的不同供应商时共用这把 Key。
+3. 将「接入配置」中对应协议的 Base URL、完整模型 ID 和 DeepAA API Key 填入客户端。「检查连接」只验证本机认证和模型目录。实际发送模型请求时，供应商可能收取费用。
+
+自定义 Agent 由你在客户端启动。希望把多次请求归入同一会话时，在这些请求中复用同一个 `X-DeepAA-Session-Id`。不提供会话标识时，每个请求单独显示。参见[自定义 Agent 接入指南和代码示例](https://github.com/AIAgentAndy/DeepAA/blob/main/docs/自研Agent网关接入指南.md)。
+
+### 查看调用记录
 
 随后在 Agent 中正常发起对话（选择 DeepAA 网关模型），DeepAA 会自动记录与分析已接入范围内的调用数据。需要查看时打开 `http://127.0.0.1:3210`：
 

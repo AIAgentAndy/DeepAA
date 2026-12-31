@@ -1,9 +1,10 @@
 import {mkdtemp, writeFile, readFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {afterEach, expect, test} from "vitest";
+import {afterEach, expect, test, vi} from "vitest";
 import {writePricingConfig} from "../src/lib/pricing";
-import {KNOWN_AGENT_IDS} from "../src/types";
+import {KNOWN_AGENT_IDS, type ProxyTarget} from "../src/types";
+import type {CaptureRouting, RawCapturedExchange} from "../src/lib/harness/types";
 import {ProxyConfigStore} from "../src/proxy-config";
 import {normalizeProxyConfigUpdate} from "../src/app/api/proxy-config/route";
 import {parseAgentPatch, parseGatewayAgents, isGatewayClientId} from "../src/proxy/gateway-agents";
@@ -11,7 +12,8 @@ import {
   createCredentialMetadata,
   CredentialMetadataRepository,
 } from "../src/lib/development-launch/credential-metadata";
-import {DevelopmentLaunchService} from "../src/lib/development-launch/service";
+import {createDevelopmentPlatformAdapter} from "../src/lib/development-launch/platform";
+import * as developmentLaunch from "../src/lib/development-launch/service";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -28,7 +30,7 @@ const grant = {
   credentialId: "classroom",
   routes: [{modelId, wireApi: "responses" as const}],
 };
-const target = {
+const target: ProxyTarget = {
   createdAt: "2026-01-01T00:00:00Z",
   updatedAt: "2026-01-01T00:00:00Z",
   id: targetId,
@@ -66,6 +68,13 @@ async function fixture() {
   const store = new ProxyConfigStore({configPath, developmentCredentialsPath});
   await store.init();
   const credentials = new CredentialMetadataRepository(developmentCredentialsPath);
+  // 凭据元数据与服务共用同一平台，避免在 Linux CI 上探测宿主桌面或调用系统命令。
+  const platform = createDevelopmentPlatformAdapter("darwin", {
+    homeDir: root,
+    async run() {
+      throw new Error("网关凭据测试禁止执行平台命令");
+    },
+  });
   for (const [key, scope] of [
     ["classroom", "gateway:testagent"],
     ["other", "gateway:other"],
@@ -78,12 +87,13 @@ async function fixture() {
         agentScope: [scope],
         label: key,
         secret: "fixture-key-only",
-        platform: "darwin",
+        platform: platform.platform,
       }),
     );
   }
   const secrets = new Map<string, string>();
-  const service = new DevelopmentLaunchService({
+  const service = new developmentLaunch.DevelopmentLaunchService({
+    platform,
     configProvider: store,
     credentials,
     credentialStore: {
@@ -224,6 +234,7 @@ test("创建专用凭据不写 CLI，同 ID 目标仍存在时拒绝延迟清理
   const before = await store.updateConfig({gatewayAgentPatch: create});
   const key = await service.createCredential(input);
   expect(key.agentScope).toEqual(input.agentScope);
+  expect(key.store).toBe((await credentials.find("classroom"))?.store);
   expect(store.getConfig()).toEqual(before);
   await store.updateConfig({gatewayAgentPatch: {...grant, credentialId: key.id}});
   expect((await service.purgeTargetCredentials(targetId)).removed).toBe(0);
@@ -293,19 +304,35 @@ test("未标注品牌的历史网关记录按客户端 ID 还原，不采纳第�
   const {clientIdentity, capturedClient} = await import("../src/lib/harness/gateway-client");
   const {resolveAgentPath} = await import("../src/lib/ingestion/thread-identity");
   const {agentTurnMetadata} = await import("../src/lib/harness/agent");
-  const routing = {
+  const routing: CaptureRouting = {
     agent: "demo",
     routeMode: "model",
+    method: "POST",
+    localUrl: "http://127.0.0.1:3211/demo/v1/responses",
     localPath: "/demo/v1/responses",
     wireApi: "responses",
     targetId: "t",
+    targetName: "历史供应商",
+    targetFormatHint: "openai",
+    upstreamUrl: "https://example.org/v1/responses",
     upstreamPath: "/v1/responses",
   };
-  const raw = {
-    routing,
-    request: {headers: {"x-session-id": "s", "x-deepaa-thread-id": "child", "x-deepaa-turn-id": "a"}},
-    response: {headers: {}},
+  // 保留完整的历史记录结构，仅省略旧版尚未写入的 gatewayClient 标记。
+  const emptyBody = {bodySizeBytes: 0, bodySha256: "0".repeat(64)};
+  const raw: RawCapturedExchange = {
+    schemaVersion: 2,
     exchangeId: "ex",
+    captureSessionId: "demo-capture",
+    sequence: 1,
+    capturedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:00.010Z",
+    durationMs: 10,
+    routing,
+    request: {...emptyBody, headers: {"x-session-id": "s", "x-deepaa-thread-id": "child", "x-deepaa-turn-id": "a"}},
+    response: {...emptyBody, headers: {}, status: 200, statusText: "OK", isStreaming: false},
+    bodyStorage: {policy: "inline"},
+    captureDiagnostics: [],
+    security: {containsSensitiveHeaders: false, headerRedactionAppliedInApi: true, rawBodiesStoredLocally: true},
   };
   expect(capturedClient({...routing, origin: "agent_local_import"})).toBeUndefined();
   expect(capturedClient({...routing, localPath: "/invalid"})).toBeUndefined();
@@ -314,7 +341,7 @@ test("未标注品牌的历史网关记录按客户端 ID 还原，不采纳第�
   const child = resolveAgentPath(raw);
   expect(child.agentName).toBe("demo");
   expect(child.parentAgentThreadId).toBe(child.rootAgentThreadId);
-  const fallback = {...raw, request: {headers: {"x-session-id": "bad id", "x-codex-session-id": "fake"}}};
+  const fallback = {...raw, request: {...raw.request, headers: {"x-session-id": "bad id", "x-codex-session-id": "fake"}}};
   expect(resolveAgentPath(fallback).confidence).toBe("low");
   expect(agentTurnMetadata(fallback)).toEqual({});
   expect(resolveAgentPath(fallback).agentSessionId).not.toBe(
@@ -334,7 +361,11 @@ test("带空白的专用引用不能被普通目标补丁规范化成 CLI 密钥
   expect(store.getConfig().revision).toBe(1);
 });
 
-test("凭据 API 不得先过滤再授予非法混合范围", async () => {
+test("凭据 API 不得先过滤再授予非法混合范围", async ({onTestFinished}) => {
+  // 路由在解析参数前先取服务，测试只替换单例入口，保留实际的请求校验和凭据逻辑。
+  const {service} = await fixture();
+  const getter = vi.spyOn(developmentLaunch, "getDevelopmentLaunchService").mockReturnValue(service);
+  onTestFinished(() => getter.mockRestore());
   const {POST, PUT} = await import("../src/app/api/development-launch/credentials/route");
   const {getLaunchNonceStore} = await import("../src/lib/development-launch/security");
   const origin = "http://127.0.0.1:54326";
@@ -439,7 +470,6 @@ test("批量操作任一身份不合格，配置与密钥均不变化", async ()
 import {RoutingConfigController} from "../src/proxy/routing-config";
 import {decideGatewayRoute} from "../src/proxy/gateway-router";
 import {buildGatewayModelId} from "../src/proxy/gateway-prefix";
-import {vi} from "vitest";
 const row = {
   id,
   targetId,

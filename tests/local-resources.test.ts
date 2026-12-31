@@ -96,11 +96,14 @@ describe("本地资源的来源和预算", () => {
     expect(track(chunk)).toBe(chunk);
     expect(track({type: "exchange_end", exchangeId: "e"})).toMatchObject({resources:{limited:true, processedCount:0}});
     expect(documentLinks(chunk.value)).toMatchObject({limited:true});
+    // ~/ 在各平台都指向测试沙箱，避免 Windows 先拒绝无盘符的路径，掩盖真正的预算边界。
     const list = (count: number, size: number) => Array.from({length: count}, (_, i) =>
-      "[doc](/" + "a".repeat(size) + "/" + i + ".md)").join("\n");
+      "[doc](~/" + "a".repeat(size) + "/" + i + ".md)").join("\n");
     expect(documentLinks(list(130, 5))).toMatchObject({candidateCount:130,processedCount:128,limited:true});
     const limited = documentLinks(list(80, 1000));
-    expect(limited.limited).toBe(true);
+    expect(limited).toMatchObject({candidateCount: 80, limited: true});
+    expect(limited.processedCount).toBeGreaterThan(0);
+    expect(limited.processedCount).toBeLessThan(limited.candidateCount);
     expect(Buffer.byteLength(JSON.stringify(limited))).toBeLessThan(60 * 1024);
     expect(open).not.toHaveBeenCalled();
   });
@@ -235,7 +238,8 @@ describe("访问授权与单个文件的真实 IO", () => {
 
   test("跨站、伪造主机、直接路径、超大请求、错误 ID 和取消全部不产生授权", async () => {
     const pick = vi.fn(async () => ({cancelled:true}));
-    for (const h of [{"sec-fetch-site":"cross-site"}, {host:"evil.invalid"}, {range:"bytes=0-1"}]) {
+    const invalidHeaders: Record<string, string>[] = [{"sec-fetch-site":"cross-site"}, {host:"evil.invalid"}, {range:"bytes=0-1"}];
+    for (const h of invalidHeaders) {
       expect((await GET(new Request(url,{headers:{...headers,...h}}))).ok).toBe(false);
     }
     expect((await GET(request("?path=/tmp/x.md"))).status).toBe(400);
