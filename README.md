@@ -105,15 +105,16 @@ npm install -g deepaa
 git clone https://github.com/AIAgentAndy/DeepAA.git
 cd DeepAA
 
-# 2. 安装依赖
-pnpm install
-
-# 3. 构建生产版本
+# 2. 检查依赖并构建生产版本
 pnpm build
 
-# 4. 启动并打开控制台
+# 3. 启动并打开控制台
 pnpm start
 ```
+
+首次构建可以直接运行 `pnpm build`。完整构建会检查运行和开发依赖，缺失或版本与锁文件不符时才执行冻结安装，复检通过后继续构建。依赖已齐时跳过安装。若只想安装依赖，可单独执行 `pnpm install --frozen-lockfile`。开发、测试、启动和子构建命令不触发这项检查。
+
+切换 pnpm 大版本后如需补装，构建会尝试通过 Corepack 复用本机已缓存的原版本，避免清空依赖目录。若原版本不可用，请按提示使用原版本。构建不启动或重启服务，运行中的源码实例请在维护时段更新。
 
 ### 日常启动
 

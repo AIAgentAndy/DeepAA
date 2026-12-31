@@ -52,7 +52,7 @@
     "status": "node ./bin/deepaa.mjs status",
     "service": "node ./bin/deepaa.mjs service",
     "postinstall": "node ./bin/deepaa-postinstall.mjs",
-    "build": "pnpm build:proxy && pnpm build:catalog-parser && next build && pnpm normalize:next-trace && pnpm verify:next-trace",
+    "build": "node ./scripts/ensure-build-dependencies.mjs && pnpm build:proxy && pnpm build:catalog-parser && next build && pnpm normalize:next-trace && pnpm verify:next-trace",
     "build:proxy": "node ./scripts/build-proxy.mjs",
     "build:catalog-parser": "node ./scripts/build-catalog-parser.mjs",
     "pricing:snapshot": "tsx scripts/update-litellm-snapshot.ts",

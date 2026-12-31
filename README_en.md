@@ -105,15 +105,16 @@ To run from source or contribute to development, you need Node.js 22.13+ (23.x r
 git clone https://github.com/AIAgentAndy/DeepAA.git
 cd DeepAA
 
-# 2. Install dependencies
-pnpm install
-
-# 3. Build the production version
+# 2. Check dependencies and build the production version
 pnpm build
 
-# 4. Start DeepAA and open the console
+# 3. Start DeepAA and open the console
 pnpm start
 ```
+
+Run `pnpm build` even on a fresh checkout. The full build checks runtime and development dependencies against the lockfile. It runs a frozen install only when needed and verifies the result before building. To install dependencies separately, run `pnpm install --frozen-lockfile`. Development, test, start and individual build commands do not run this check.
+
+After a pnpm major version change, the build tries to reuse the previous version from the local Corepack cache to avoid clearing the dependency directory. If that version is unavailable, use the version shown in the error. The build does not start or restart services. Update running source installations during a maintenance window.
 
 ### Everyday Startup
 
