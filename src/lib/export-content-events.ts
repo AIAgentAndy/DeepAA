@@ -52,6 +52,7 @@ import {
   type PersistedRequestDedupe,
 } from "./export-request-dedupe";
 import { loadExportListRows } from "./export-list-rows";
+import type {ResourceLinks} from "./local-resources/links";
 
 const MAX_TEXT_CHUNK_BYTES = 16 * 1024;
 /** 单条目缓冲上限：超过即放弃「服务端跳过继承正文」，绝不无界缓存。 */
@@ -202,6 +203,8 @@ export type ExportContentEvent =
   | {
       type: "exchange_end";
       exchangeId: string;
+      /** 仅显式展开单个 Exchange 的 Web 响应可能带本地资源引用。 */
+      resources?: ResourceLinks;
       /** includeInherited=false 时服务端未下发的继承条数（正文已省略）。 */
       hiddenInheritedInputCount?: number;
     }

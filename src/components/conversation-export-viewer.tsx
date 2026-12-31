@@ -40,6 +40,8 @@ import { formatFailoverBadgeText } from "@/lib/failover-display";
 import { datetimeLocalValueToIso, formatLocalDateTime, isoToDatetimeLocalValue } from "@/lib/local-time";
 import {useGlobalTimeZone} from "@/lib/timezone-preference";
 import { MarkdownView } from "@/components/markdown-view";
+import {DirectoryAccess} from "@/components/local-resources";
+import type {ResourceLinks} from "@/lib/local-resources/links";
 import { agentDisplayName } from "@/lib/agent-display";
 
 const INPUT_CATS = INPUT_CONTENT_CATEGORIES;
@@ -233,7 +235,6 @@ export function ConversationExportViewer({
   onQueryChange,
   drillCategories,
   toolNameFilter,
-  onClearToolNameFilter,
   retentionDays,
 }: ConversationExportViewerProps) {
   // 全站统一时区（右上角选择器）：时间展示与起止时间输入的换算都按它执行
@@ -258,8 +259,6 @@ export function ConversationExportViewer({
   const [pageMaxBytes, setPageMaxBytes] = useState(initial.pageMaxBytes ?? DEFAULT_PAGE_MAX_BYTES);
   const [selected, setSelected] = useState<Set<ConversationCategory>>(new Set(initial.categories ?? []));
   const [data, setData] = useState<ExportContentPageResult | undefined>();
-  const [error, setError] = useState("");
-  const [pageError, setPageError] = useState("");
   const [oversizedExchange, setOversizedExchange] = useState<OversizedExchangeState>();
   // ── 无限加载列表（mode=fullPage，2026-09-17 用户确认）──────────────────────
   // 列表行只消费 SQLite 物化摘要（零 raw）；展开某一步时才按需读 raw，收起即释放。
@@ -346,7 +345,6 @@ export function ConversationExportViewer({
     setExchangeLimit(normalizeExchangeLimit(next.exchangeLimit, mode));
     setPageMaxBytes(next.pageMaxBytes ?? DEFAULT_PAGE_MAX_BYTES);
     setSelected(new Set(next.categories ?? []));
-    setPageError("");
     setOversizedExchange(undefined);
   }, [initialQuery, mode]);
 
@@ -619,55 +617,6 @@ export function ConversationExportViewer({
     return () => observer.disconnect();
   }, [autoLoadMore, embedded, loadMoreRows]);
 
-  const timeFilteredItems = useMemo(() => {
-    const items = data?.items || [];
-    if (!startTime && !endTime) return items;
-    return items.filter(item => {
-      const capturedAt = item.capturedAt;
-      if (startTime && capturedAt < startTime) return false;
-      if (endTime && capturedAt > endTime) return false;
-      return true;
-    });
-  }, [data, startTime, endTime]);
-
-  const timeFilteredExchanges = useMemo(() => {
-    const exchanges = data?.exchanges || [];
-    if (!startTime && !endTime) return exchanges;
-    return exchanges.filter(exchange => {
-      if (startTime && exchange.capturedAt < startTime) return false;
-      if (endTime && exchange.capturedAt > endTime) return false;
-      return true;
-    });
-  }, [data, startTime, endTime]);
-
-  const visibleItems = useMemo(() => {
-    if (deferredSelected.size === 0) return timeFilteredItems;
-    return timeFilteredItems.filter(item => {
-      const sideCategories = item.side === "input" ? INPUT_CATS : OUTPUT_CATS;
-      const selectedForSide = sideCategories.some(category => deferredSelected.has(category));
-      return !selectedForSide || deferredSelected.has(item.category);
-    });
-  }, [timeFilteredItems, deferredSelected]);
-
-  // Harness 页签下钻：按工具名过滤（含该工具的 tool_use / tool_result 条目）。
-  // 嵌入式默认隐藏「继承上下文」，让「这步实际新增了什么」一眼可见（2026-09-11）。
-  const [hideInherited, setHideInherited] = useState(true);
-  const stepScopedItems = useMemo(() => {
-    if (!embedded || !hideInherited) return visibleItems;
-    return visibleItems.filter(item => item.stepDiff !== "inherited");
-  }, [visibleItems, embedded, hideInherited]);
-  const hiddenInheritedCount = visibleItems.length - stepScopedItems.length;
-  const toolFilteredItems = useMemo(() => {
-    const filter = toolNameFilter?.trim();
-    if (!filter) return stepScopedItems;
-    return stepScopedItems.filter(item => item.toolName === filter);
-  }, [stepScopedItems, toolNameFilter]);
-
-  const groups = useMemo(
-    () => groupExportContentExchanges(timeFilteredExchanges, toolFilteredItems),
-    [timeFilteredExchanges, toolFilteredItems],
-  );
-
   function updateQuery(
     patch: Partial<ExportConversationQueryInput>,
     navigation: ExportQueryNavigation = "replace",
@@ -690,7 +639,6 @@ export function ConversationExportViewer({
   }
 
   function resetPagination() {
-    setPageError("");
     setOversizedExchange(undefined);
   }
 
@@ -814,8 +762,6 @@ export function ConversationExportViewer({
     if (busy) return;
     contentRequestRef.current?.abort();
     setData(undefined);
-    setError("");
-    setPageError("");
     setRetryNonce(value => value + 1);
   }
 
@@ -1011,6 +957,7 @@ export function ConversationExportViewer({
           <ConversationItemView
             key={`${item.side}-${exchange.exchangeId}-${index}`}
             item={item}
+            resources={item.side === "output" && item.category === "assistant" ? exchange.resources : undefined}
             exchangeId={exchange.exchangeId}
             index={index}
             copiedKey={copiedKey}
@@ -1123,6 +1070,7 @@ export function ConversationExportViewer({
                 : null}
             </div>
             <div className="exp-filter-footer-actions">
+              <DirectoryAccess />
               <button type="button" className="btn" disabled={rangeRequired || fullExportPreflightLoading} onClick={() => void requestFullDownload("markdown")}>导出完整 Markdown</button>
               <button type="button" className="btn" disabled={rangeRequired || fullExportPreflightLoading} onClick={() => void requestFullDownload("jsonl")}>导出完整 JSONL</button>
             </div>
@@ -1601,6 +1549,7 @@ function ExchangeSidePlaceholder({
 
 function ConversationItemView({
   item,
+  resources,
   exchangeId,
   index,
   copiedKey,
@@ -1608,6 +1557,7 @@ function ConversationItemView({
   showUniqueStepBadge,
 }: {
   item: ExportContentItem;
+  resources?: ResourceLinks;
   exchangeId: string;
   index: number;
   copiedKey: string;
@@ -1691,7 +1641,7 @@ function ConversationItemView({
         </div>
         {item.text ? (
           item.category === "assistant" || item.category === "reasoning"
-            ? <MarkdownView text={displayText} />
+            ? <MarkdownView text={displayText} resources={resources} />
             : <div className="txt">{displayText}</div>
         ) : null}
         {item.mediaDescriptors.length > 0 ? (
@@ -1748,7 +1698,7 @@ function ConversationItemView({
           </div>
           <div className="raw-section-body conv-fullscreen-body">
             {item.category === "assistant" || item.category === "reasoning"
-              ? <MarkdownView text={item.text} />
+              ? <MarkdownView text={item.text} resources={resources} />
               : <div className="txt">{item.text}</div>}
             {/* 全屏正文收尾标识（2026-09-29 用户确认）：滚动到底后的居中底线文案。 */}
             <div className="conv-fullscreen-footer" aria-hidden="true">~ 我是有底线的 ~</div>

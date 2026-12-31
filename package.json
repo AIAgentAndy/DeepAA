@@ -64,6 +64,7 @@
     "test:coverage": "vitest run --coverage.enabled --coverage.reporter=json --coverage.reporter=json-summary --coverage.reporter=text-summary",
     "test:gateway-agents": "vitest run tests/agent-access-concurrency.test.tsx tests/agent-access-ui.test.tsx tests/agent-binding-edges.test.ts tests/agent-bindings.test.ts tests/agent-check-api.test.ts tests/agent-dashboard-limit-ui.test.tsx tests/agent-dashboard-limit.test.ts tests/agent-directory.test.ts tests/agent-export-range.test.tsx tests/agent-manager.test.tsx tests/agent-overview-api.test.ts tests/agent-overview-ui.test.tsx tests/agent-overview.test.ts tests/agent-profile.test.ts tests/agent-resource-interaction.test.tsx tests/agent-resource-scope.test.ts tests/gateway-agents.test.ts tests/gateway-client-proxy.test.ts tests/gateway-agents-ui.test.tsx tests/gateway-agents-interaction.test.tsx && tsx --test --test-name-pattern=自研网关离线派生 tests/sqlite-derivation.test.ts",
     "test:gateway-browser": "node tests/gateway-agents-browser-smoke.mjs",
+    "test:local-doc-browser": "tsx tests/local-doc-browser-smoke.mjs",
     "test:package": "node ./scripts/test-package-smoke.mjs",
     "test:sqlite": "tsx --test tests/sqlite-schema.test.ts tests/raw-source-reader.test.ts tests/sqlite-derivation.test.ts tests/sqlite-worker.test.ts tests/sqlite-retention-window.test.ts tests/sqlite-auto-purge-scheduler.test.ts tests/sqlite-workbench-queries.test.ts tests/sqlite-workbench-search.test.ts tests/sqlite-export-conversation.test.ts tests/export-content-stream.test.ts tests/sqlite-token-pricing.test.ts tests/sqlite-large-data.test.ts tests/catalog-notification-store.test.ts tests/sqlite-harness-snapshot.test.ts tests/sqlite-harness-backfill.test.ts tests/sqlite-harness-inventory-trust.test.ts tests/workbench-harness-client.test.ts tests/sqlite-step-capabilities.test.ts tests/sqlite-capability-lookup.test.ts tests/sqlite-zcode-tool-executions.test.ts tests/sqlite-capability-usage.test.ts tests/sqlite-skill-activations.test.ts tests/sqlite-step-evidence-p1.test.ts tests/sqlite-agent-local-import.test.ts tests/sqlite-dsh-local-import.test.ts tests/sqlite-codex-local-import.test.ts tests/sqlite-legacy-identity-repair.test.ts tests/export-list-rows.test.ts tests/export-deep-link.test.ts",
     "repair:legacy-sessions": "tsx ./scripts/reproject-legacy-identity-sessions.ts",
@@ -77,6 +78,7 @@
     "gpt-tokenizer": "^3.4.0",
     "jsonc-parser": "^3.3.1",
     "lucide-react": "1.17.0",
+    "mdast-util-from-markdown": "2.0.3",
     "mermaid": "^12.2.0",
     "next": "16.2.6",
     "playwright": "^1.55.0",
@@ -85,6 +87,7 @@
     "react-markdown": "^10.1.0",
     "rehype-highlight": "^7.0.2",
     "remark-gfm": "^4.0.1",
+    "sharp": "0.34.5",
     "smol-toml": "^1.7.0",
     "stream-json": "^3.5.0",
     "yaml": "^2.9.0"

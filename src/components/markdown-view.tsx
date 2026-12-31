@@ -1,18 +1,14 @@
 "use client";
 
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, {defaultUrlTransform} from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { MermaidDiagram, isMermaidCodeElement, reactNodeText } from "./mermaid-diagram";
-
-/**
- * 超长正文跳过 Markdown 解析直接回退纯文本，避免打开详情时阻塞主线程；
- * 阈值按常见模型单条输出的量级放宽，覆盖绝大多数 markdown 响应。
- */
-const MAX_MARKDOWN_CHARACTERS = 200_000;
+import {CopyPath, LocalImage} from "./local-resources";
+import {localLink, MARKDOWN_CHAR_LIMIT, MAX_INLINE_IMAGES, resourceKind, type ResourceLinks} from "@/lib/local-resources/links";
 
 /**
  * 共享 Markdown 渲染视图：GFM（表格/任务列表/删除线）+ 代码块语法高亮
@@ -100,22 +96,74 @@ const markdownComponents: Components = {
   },
 };
 
-export function MarkdownView({ text }: { text: string }) {
-  const oversized = text.length > MAX_MARKDOWN_CHARACTERS;
+/** 外链保留协议过滤。本地链接只通过已登记的引用跳转，文件地址永远不作原生 href/src。 */
+export function MarkdownView({text, resources}: {text: string; resources?: ResourceLinks}) {
+  const oversized = text.length > MARKDOWN_CHAR_LIMIT;
   const content = useMemo(() => {
     if (oversized) return null;
+    const automatic = new Set<number>();
+    const components: Components = {
+      ...markdownComponents,
+      a({href = "", children, title, node}) {
+        // 缩略图自身包含授权及放大按钮。与跳转入口并列，不能将操作按钮嵌入 a。
+        const linkedImage = node?.children.some(n => n.type === "element" && n.tagName === "img");
+        const label = linkedImage ? title || "打开链接" : children;
+        const renderLink = (link: ReactNode) => linkedImage ? <>{children}{link}</> : link;
+        if (/^https?:\/\//i.test(href)) {
+          return renderLink(<a href={href} title={title} target="_blank" rel="noopener noreferrer">{label}</a>);
+        }
+        if (/^(?:#|mailto:|\/(?:export|token-pricing|dashboard)?(?:[?#]|$))/i.test(href)) {
+          return renderLink(<a href={href} title={title}>{label}</a>);
+        }
+        const key = localLink(href);
+        if (!key) return <>{children}</>;
+        const id = resources?.links[key];
+        if (id && resourceKind(key) === "document") {
+          return renderLink(<a href={`/local-doc/${id}`} title={key} target="_blank" rel="noopener noreferrer">{label}</a>);
+        }
+        if (id && resourceKind(key) === "image") {
+          return renderLink(<LocalImage id={id} alt={reactNodeText(label) || key} automatic={false}/>);
+        }
+        return <span title={key}>{children} <CopyPath path={key} label="复制路径"/></span>;
+      },
+      img({src, alt, node}) {
+        const value = typeof src === "string" ? src : "";
+        const label = alt || "图片";
+        if (/^https?:\/\//i.test(value)) {
+          return <a href={value} target="_blank" rel="noopener noreferrer">{label}（外部图片）</a>;
+        }
+        const key = localLink(value);
+        const id = key && resources?.links[key];
+        if (!id || resourceKind(key) !== "image") {
+          return <span>{label}（无法自动预览）{key && <CopyPath path={key}/>}</span>;
+        }
+        const offset = node?.position?.start.offset;
+        const auto = offset !== undefined && automatic.has(offset);
+        return <LocalImage id={id} alt={label} automatic={auto} limited={!auto}/>;
+      },
+    };
     return (
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[rehypeHighlight]}
-        components={markdownComponents}
+        components={components}
+        urlTransform={(value, attribute, node) => {
+          const key = localLink(value);
+          const offset = node.position?.start.offset;
+          if (key && resources?.links[key] && resourceKind(key) === "image" && attribute === "src"
+            && offset !== undefined && automatic.size < MAX_INLINE_IMAGES) automatic.add(offset);
+          return key ? value : defaultUrlTransform(value);
+        }}
       >
         {text}
       </ReactMarkdown>
     );
-  }, [oversized, text]);
+  }, [oversized, text, resources]);
   if (oversized) {
-    return <div className="txt">{text}</div>;
+    return <><p role="status">正文超过 20 万字符，已切换为纯文本。</p><div className="txt">{text}</div></>;
   }
-  return <div className="markdown-view">{content}</div>;
+  return <div className="markdown-view">
+    {resources?.limited && <p className="resource-notice" role="status">部分本地引用受限，未解析的链接可复制路径。</p>}
+    {content}
+  </div>;
 }

@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import {AppDialogs} from "@/components/confirm-dialog";
 import {CatalogMaintenanceBanner} from "@/components/catalog-maintenance-banner";
 import "./globals.css";
+import "./local-resources.css";
 
 export const metadata: Metadata = {
   title: "DeepAA",

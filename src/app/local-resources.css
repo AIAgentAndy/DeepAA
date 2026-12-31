@@ -1,0 +1,108 @@
+/* 独立预览仅负责版心和工具栏，排版、明暗主题、Mermaid 都沿用 .markdown-view。 */
+.document-shell {
+  min-height: 100dvh;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.document-toolbar, .document-tools, .document-identity, .resource-grant, .resource-failure, .resource-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.document-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  padding: 12px clamp(16px, 4vw, 64px);
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.document-identity { min-width: 0; font-size: 15px; }
+.document-identity svg { color: var(--muted); flex: none; margin-left: 6px; }
+.document-identity strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.document-tools { flex: none; }
+.document-tools a { text-decoration: none; }
+.document-content {
+  max-width: 1080px;
+  margin: auto;
+  padding: clamp(24px, 4vw, 56px) clamp(16px, 4vw, 48px) 12vh;
+  overflow-wrap: anywhere;
+}
+.document-content .markdown-view { font-size: 16px; line-height: 1.85; }
+.document-content .markdown-view h1 { font-size: clamp(23px, 3vw, 31px); }
+.document-content .markdown-view h2 { font-size: 22px; }
+.document-content .markdown-view h3 { font-size: 18px; }
+.document-content .txt, .document-source { white-space: pre-wrap; overflow-wrap: anywhere; }
+.resource-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: none;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+}
+.resource-overlay::backdrop { background: transparent; }
+.resource-overlay.image[open] { display: grid; place-items: center; overflow: auto; background: #080c12eb; }
+.resource-overlay.image > img { width: 96vw; height: 94dvh; object-fit: contain; }
+.resource-overlay.image > button {
+  position: fixed;
+  right: 16px;
+  top: 16px;
+  padding: 8px;
+  border-radius: 50%;
+  color: white;
+  border: 1px solid #ffffff40;
+  background: #0009;
+  display: grid;
+}
+.resource-grant { justify-content: space-between; margin-block: 8px; }
+.resource-grant button { flex: none; }
+.resource-path { word-break: break-all; font-family: var(--mono); font-size: 13px; }
+.resource-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.resource-copy:hover { text-decoration: underline; }
+.local-image { display: block; margin-block: 10px; }
+.resource-zoom { display: block; position: relative; max-width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.resource-zoom img { display: block; width: auto; height: auto; max-height: 76vh; object-fit: contain; }
+.resource-zoom svg {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  color: white;
+  background: #0009;
+  border-radius: 6px;
+  padding: 6px;
+  box-sizing: content-box;
+}
+.resource-placeholder, .resource-notice {
+  border: 1px solid var(--border);
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 13px;
+  color: var(--muted);
+}
+.resource-placeholder, .resource-failure { flex-wrap: wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .document-toolbar { align-items: stretch; flex-direction: column; }
+  .document-tools { gap: 5px; flex-wrap: wrap; }
+  .document-tools button, .document-tools a { font-size: 12px; padding: 6px; }
+  .document-tools .theme-toggle { width: 30px; height: 30px; margin-left: auto; }
+  .resource-overlay footer { flex-wrap: wrap; }
+}

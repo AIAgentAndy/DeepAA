@@ -10,6 +10,7 @@ import {
 } from "@/lib/export-content-events";
 import { planExportContentPage } from "@/lib/export-page-plan";
 import { parseExportBodySide } from "@/lib/export-query";
+import {trackAssistantReferences} from "@/lib/local-resources/references";
 import {
   acquireExplicitRawLease,
   type ExplicitRawLease,
@@ -118,7 +119,9 @@ export async function GET(request: Request): Promise<Response> {
   })[Symbol.asyncIterator]();
   try {
     const first = await iterator.next();
-    return new Response(ndjsonStream(iterator, first, lease, request.signal), {
+    const track = filters.exchangeId && !filters.summaryOnly && filters.side !== "request"
+      ? trackAssistantReferences() : undefined;
+    return new Response(ndjsonStream(iterator, first, lease, request.signal, track), {
       headers: contentHeaders(),
     });
   } catch (error) {
@@ -133,6 +136,7 @@ function ndjsonStream(
   first: IteratorResult<ExportContentEvent>,
   lease: ExplicitRawLease,
   signal: AbortSignal,
+  track?: ReturnType<typeof trackAssistantReferences>,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let pending = first.done ? undefined : first.value;
@@ -168,7 +172,8 @@ function ndjsonStream(
           controller.close();
           return;
         }
-        controller.enqueue(encoder.encode(`${JSON.stringify(next.value)}\n`));
+        const event = track ? track(next.value) : next.value;
+        controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
       } catch (error) {
         await close();
         controller.error(error);

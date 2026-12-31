@@ -153,6 +153,12 @@ Then start a normal conversation in your agent (select a DeepAA gateway model). 
 - **Token pricing**: inspect token usage, costs, and calculation details for each request.
 - **Agent capabilities**: inventory each agent's skills, MCP servers, tools, and rules; compare and sync skills; view usage analysis, call tracing, and mechanism profiles.
 
+### Read local files in assistant replies
+
+Expand an assistant reply in **Interaction content** and follow a local Markdown link to open it in a new tab. Inline, full-screen and document views share table formatting, syntax highlighting and Mermaid diagrams. No extension is required. Relative links resolve from the current document. Previews show the current file on disk. DeepAA does not archive linked files.
+
+Open a file once or use the system picker to allow a project folder and its subfolders. Manage or revoke access in the folder permissions dialog. Authorized PNG, JPEG and WebP images load on demand and can be enlarged. External images appear as links. The document limit is 1 MiB, with a plain-text fallback above 200,000 characters. The image limits are 8 MiB and 16 megapixels. Reopen the original step after a reference expires or the service restarts.
+
 ## More Documentation
 
 For detailed agent setup, billing rules, failover, data management, runtime configuration, and troubleshooting, see the [official documentation](https://deepaa.dev/en-US/docs).

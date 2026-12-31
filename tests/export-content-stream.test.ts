@@ -344,6 +344,34 @@ test("首条可见 Exchange 超过预算时在打开 Raw 前失败", async () =>
   });
 });
 
+test("单步展开只登记本次输出里的文件，列表、请求和超预算路径不签发引用", async () => {
+  const fixture = await createSqliteFixture();
+  fixtures.push(fixture);
+  const base = fixture.dataDir.replaceAll("\\", "/");
+  const text = "[说明](<" + base + "/示例.md>)\n\n![图](<" + base + "/示例.png>)";
+  const seeded = await seedCategoryFilterContent(fixture, text);
+  process.env.DEEPAA_DATA_DIR = fixture.dataDir;
+  const route = await import("../src/app/api/export/content/route.js");
+  const {streamExportContentPage} = await import("../src/lib/export-content-client.js");
+  const query = "/api/export/content?exchange=" + seeded.exchangeId + "&exchangeLimit=1&pageMaxBytes=65536";
+  const list = await route.GET(localRequest(query + "&summaryOnly=1"));
+  assert.equal(list.status, 200);
+  assert.doesNotMatch(await list.text(), /"resources":/);
+  const request = await route.GET(localRequest(query + "&side=request"));
+  assert.doesNotMatch(await request.text(), /"resources":/);
+  const result = await streamExportContentPage(await route.GET(localRequest(query)), {includeInherited: false});
+  const {resources} = result.exchanges[0]!;
+  assert.equal(result.items.find(item => item.category === "assistant")?.text, text);
+  assert.equal(resources?.processedCount, 2);
+  assert.equal(resources?.limited, false);
+  assert.deepEqual(Object.keys(resources!.links), [base + "/示例.md", base + "/示例.png"]);
+  fixture.db.prepare("UPDATE raw_exchange_refs SET response_body_bytes=? WHERE exchange_id=?")
+    .run(128 * 1024 * 1024, seeded.exchangeId);
+  const blocked = await route.GET(localRequest(query));
+  assert.equal(blocked.status, 413);
+  assert.doesNotMatch(await blocked.text(), /"resources":/);
+});
+
 test("用户确认超预算 Exchange 后只流式加载当前游标下该条记录", async () => {
   const fixture = await createSqliteFixture();
   fixtures.push(fixture);
@@ -1808,6 +1836,7 @@ async function seedContentExchange(
  */
 async function seedCategoryFilterContent(
   fixture: SqliteFixture,
+  responseText?: string,
 ): Promise<{ sessionId: string; threadId: string; exchangeId: string }> {
   const sessionId = "asess-category-filter";
   const threadId = "athread-category-filter";
@@ -1817,6 +1846,7 @@ async function seedCategoryFilterContent(
   const exchange = openAiResponsesExchange({
     exchangeId,
     timestamp,
+    responseText,
     sequence: 1,
     instructions: "系统说明",
     input: [
@@ -2031,13 +2061,14 @@ function openAiResponsesExchange(options: {
   sequence: number;
   instructions: string;
   input: OpenAiResponsesInputItem[];
+  responseText?: string;
 }): RawCapturedExchangeV2 {
   const requestBody = JSON.stringify({
     model: "fixture-model",
     instructions: options.instructions,
     input: options.input,
   });
-  const responseText = `回答 ${options.exchangeId}`;
+  const responseText = options.responseText ?? `回答 ${options.exchangeId}`;
   const responseBody = JSON.stringify({
     type: "message",
     content: [{ type: "text", text: responseText }],

@@ -1,4 +1,6 @@
+import {sameLogicalConversationItem} from "./export-item-identity";
 import type { ConversationItem } from "./export-conversation";
+import type {ResourceLinks} from "./local-resources/links";
 import type {
   ExportContentCompleteness,
   ExportContentEvent,
@@ -23,6 +25,7 @@ type ExchangeStart = Extract<ExportContentEvent, { type: "exchange_start" }>;
 type ExchangeError = Extract<ExportContentEvent, { type: "exchange_error" }>;
 
 export interface ExportContentExchange extends Omit<ExchangeStart, "type"> {
+  resources?: ResourceLinks;
   hiddenInheritedInputCount: number;
   contentError?: ExchangeError;
 }
@@ -226,6 +229,7 @@ export async function streamExportContentPage(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const exchanges = new Map<string, ExchangeStart>();
+  const resources = new Map<string, ResourceLinks>();
   const hiddenInheritedInputCounts = new Map<string, number>();
   const activeItems = new Map<string, ActiveItem>();
   const activeKeysByOrdinal = new Map<string, string>();
@@ -285,6 +289,7 @@ export async function streamExportContentPage(
       return;
     }
     if (event.type === "exchange_end") {
+      if (event.resources) resources.set(event.exchangeId, event.resources);
       // 服务端 includeInherited=false 时不再下发继承正文，只回计数。
       if (event.hiddenInheritedInputCount !== undefined) {
         hiddenInheritedInputCounts.set(event.exchangeId, event.hiddenInheritedInputCount);
@@ -402,6 +407,7 @@ export async function streamExportContentPage(
     const { type: _type, ...exchange } = event;
     return {
       ...exchange,
+      resources: resources.get(exchangeId),
       hiddenInheritedInputCount: hiddenInheritedInputCounts.get(exchangeId) ?? 0,
       contentError: exchangeErrorById.get(exchangeId),
     };
@@ -456,26 +462,6 @@ function mergeLogicalConversationItems(items: ExportContentItem[]): ExportConten
     previous.mediaDescriptorOrdinals = previous.mediaDescriptors.map(descriptor => descriptor.ordinal);
   }
   return merged;
-}
-
-function sameLogicalConversationItem(left: ExportContentItem, right: ExportContentItem): boolean {
-  const sameExchange = left.exchangeId === right.exchangeId;
-  const sameIdentity = left.logicalId && right.logicalId
-    ? left.logicalId === right.logicalId
-    : left.category === right.category
-    && left.toolName === right.toolName
-    && left.toolUseId === right.toolUseId;
-  const mergeableOutput = left.side === "output" && right.side === "output";
-  const mergeableToolResult = left.side === "input"
-    && right.side === "input"
-    && left.category === "tool_result"
-    && right.category === "tool_result"
-    && !!left.toolUseId;
-  return sameExchange
-    && sameIdentity
-    && (mergeableOutput || mergeableToolResult)
-    && left.stepDiff === "unique"
-    && right.stepDiff === "unique";
 }
 
 function parseExportContentEvent(line: string): ExportContentEvent {
