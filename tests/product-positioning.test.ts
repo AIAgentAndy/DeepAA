@@ -87,7 +87,7 @@ test("package metadata is ready for permissive open source release", () => {
     "next.config.ts",
     "tsconfig.json",
   ]);
-  expect(packageJson.bin).toEqual({ "deepaa": "./bin/deepaa.mjs" });
+  expect(packageJson.bin).toEqual({ "deepaa": "bin/deepaa.mjs" });
   expect(packageJson.scripts["legacy:start"]).toBeUndefined();
   expect(packageJson.scripts.typecheck).toContain("tsc --noEmit");
 });

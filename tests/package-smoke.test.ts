@@ -76,8 +76,9 @@ describe("npm 发布包", () => {
       import("node:fs/promises").then(({mkdir}) => mkdir(installDir, {recursive: true})),
     ]);
     const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-    // npm pack 需现场打包 21MB 产物，刚构建完/冷文件系统时可超默认 30s。
-    const packed = await run(npm, ["pack", "--json", "--pack-destination", packDir], {
+    // npm publish --dry-run 会把演练标志传给子进程。仅在临时目录实际打包和安装，
+    // 否则 npm 仍返回文件名和成功码，却没有可验证的安装包。外层发布仍由调用者控制。
+    const packed = await run(npm, ["pack", "--json", "--dry-run=false", "--pack-destination", packDir], {
       cwd: rootDir,
       env: process.env,
     }, 180_000);
@@ -92,6 +93,7 @@ describe("npm 发布包", () => {
     expect(packagedPaths).toContain("scripts/verify-next-trace.mjs");
     expect(packagedPaths).toContain("data/defaults/litellm-model-prices.snapshot.json");
     const tarball = join(packDir, packResult[0]!.filename);
+    expect(existsSync(tarball), "npm pack 未生成临时安装包").toBe(true);
 
     await writeFile(join(installDir, "package.json"), JSON.stringify({private: true}), "utf8");
     // vitest 全局 HOME 沙箱（tests/helpers/home-sandbox.ts）使 npm 的 cacache
@@ -105,6 +107,7 @@ describe("npm 发布包", () => {
     await mkdir(npmCacheDir, {recursive: true});
     const installed = await run(npm, [
       "install",
+      "--dry-run=false",
       "--omit=dev",
       "--ignore-scripts",
       "--no-audit",
@@ -117,6 +120,7 @@ describe("npm 发布包", () => {
     expect(installed.code, installed.stderr).toBe(0);
 
     const packageDir = join(installDir, "node_modules", "deepaa");
+    expect(existsSync(join(packageDir, "package.json")), "npm install 未将发布包装入临时目录").toBe(true);
     const hiddenNext = join(packageDir, ".next.hidden");
     await rename(join(packageDir, ".next"), hiddenNext);
     await chmod(packageDir, 0o555);

@@ -1,5 +1,5 @@
 import {EventEmitter} from "node:events";
-import {access, mkdir, mkdtemp, readFile, rm, stat, writeFile} from "node:fs/promises";
+import {access, mkdir, readFile, rm, stat, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {afterAll, describe, expect, test} from "vitest";
@@ -371,13 +371,14 @@ describe("跨平台 Deepaa 启动器", () => {
     const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf-8")) as {
       bin: Record<string, string>;
     };
-    const source = await readFile(new URL("../bin/deepaa.mjs", import.meta.url), "utf-8");
-
-    expect(packageJson.bin["deepaa"]).toBe("./bin/deepaa.mjs");
+    // 直接验证 npm 清单声明的入口，避免测试绕过实际打包路径。
+    expect(packageJson.bin.deepaa).toBe("bin/deepaa.mjs");
+    const entry = new URL("../" + packageJson.bin.deepaa, import.meta.url);
+    const source = await readFile(entry, "utf-8");
     expect(source).toContain("SIGINT");
     expect(source).toContain("SIGTERM");
     if (process.platform !== "win32") {
-      const info = await stat(new URL("../bin/deepaa.mjs", import.meta.url));
+      const info = await stat(entry);
       expect(info.mode & 0o111).not.toBe(0);
     }
     await expect(access(new URL("../bin/inspector", import.meta.url))).rejects.toThrow();
